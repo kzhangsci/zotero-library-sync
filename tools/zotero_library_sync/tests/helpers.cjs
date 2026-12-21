@@ -17,7 +17,7 @@ function config() {
 function fixture() {
   const f = { requests: [], launches: [], reads: [], sleeps: [], state: { active: false, view: null, text: "当前无任务" },
     publicConfig: config(), operationStatus: "completed", manifest: { ...MANIFEST }, online: true,
-    keys: Object.fromEntries(["glm", "deepseek", "mineru"].map(p => [p, "synthetic-reveal-only-" + p])),
+    keys: Object.fromEntries(["glm", "deepseek"].map(p => [p, "synthetic-reveal-only-" + p])),
     preview: { preview_id: RUN, text: "将处理一篇文献", items: [{ key: "ABCDEFG2", citekey: "Sample2026", title: "示例" }], deferred: [] } };
   f.io = {
     async readJSON(p) { f.reads.push(p); if (!f.manifest) throw { code: "MISSING" }; return { ...f.manifest }; },
@@ -27,7 +27,7 @@ function fixture() {
       if (!f.online) throw new Error("synthetic network failure");
       const route = new URL(url).pathname;
       let data;
-      if (route === "/v1/status") data = { capabilities: ["keys-v1", "mineru-v1", "translation-policy-v1", "model-choices-v1", "credential-reveal-v1", "model-profiles-v2", "model-test-role-v1"], ...f.state };
+      if (route === "/v1/status") data = { capabilities: ["keys-v1", "page-reader-v1", "translation-policy-v1", "model-choices-v1", "credential-reveal-v1", "model-profiles-v2", "model-test-role-v1"], ...f.state };
       else if (route === "/v1/config") {
         if (options.method === "POST") {
           const body = JSON.parse(options.body);
@@ -38,9 +38,6 @@ function fixture() {
       } else if (route === "/v1/keys") {
         for (const [p, key] of Object.entries(JSON.parse(options.body).keys)) if (key) { f.publicConfig.credentials[p] = true; f.keys[p] = key; }
         data = f.publicConfig;
-      } else if (route === "/v1/mineru") {
-        if (options.method === "POST" && JSON.parse(options.body).key) f.keys.mineru = JSON.parse(options.body).key;
-        data = { configured: true, saved: true, source: "encrypted" };
       } else if (route === "/v1/credentials/reveal") {
         const provider = JSON.parse(options.body).provider;
         data = { provider, key: f.keys[provider], source: "encrypted" };
@@ -79,7 +76,7 @@ class Element {
   getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
   removeAttribute(k) { delete this.attrs[k]; }
   scrollIntoView(options) { this.scrollOptions = options; }
-  focus(options) { this.focusOptions = options; }
+  focus(options) { this.focusOptions = options; if (this.ownerDocument) this.ownerDocument.activeElement = this; }
   addEventListener(name, fn) { if (!this.listeners.has(name)) this.listeners.set(name, new Set()); this.listeners.get(name).add(fn); }
   removeEventListener(name, fn) { this.listeners.get(name)?.delete(fn); }
   async emit(name, data = {}) {
@@ -127,6 +124,9 @@ function ui(f = fixture()) {
     createClient: () => new Bridge.Client(f.io, () => saved),
     getSelection: () => ({ items: [{ key: "ABCDEFG2", title: "当前条目" }], ignored: 0 }), panelClosed() {} };
   const controller = new Panel.Controller(window, host, f.client);
+  // Existing flow tests auto-answer the custom confirmation; dedicated dialog
+  // tests below restore the real method and operate its actual controls.
+  controller.confirmAction = async spec => window.confirm(spec.title + "\n" + spec.summary);
   return { f, controller, window, host, doc, intervals, timeouts, el: id => doc.getElementById(id) };
 }
 module.exports = { Bridge, Panel, ROOT, OP, RUN, PATHS, TOKEN, MANIFEST, fixture, ui, Element, Document };

@@ -92,7 +92,7 @@ test("new blank templates default to thinking on + effort high without changing 
   // Fresh glm drafts explicitly name the Coding Plan endpoint; the model stays
   // an explicit user choice and saved profiles never migrate.
   assert.equal(Bridge.profileDefaults("glm").base_url, CODING);
-  assert.equal(Bridge.profileDefaults("zcode").reasoning_effort, "high");
+  assert.throws(() => Bridge.profileDefaults("zcode"), { code: "INPUT" });
   assert.deepEqual(Bridge.defaults().qc, { provider: "glm", model: "", reasoning_effort: "default", timeout: 1500, max_tokens: 32768 });
   const u = blank(); t.after(() => u.controller.close()); await u.controller.init();
   for (const phase of ["qc", "zh"]) {
@@ -332,17 +332,17 @@ test("official GLM docs fetch without a saved key; paid tests and custom listing
   assert.equal(u.f.posts("/v1/config").length, 0);
 });
 
-test("Coding Plan docs are credential-free, exclude FlashX, and the trusted coding endpoint needs no extra confirmation", async t => {
+test("Coding Plan displays the returned endpoint catalog including 5.4 and future IDs", async t => {
   const u = blank(); t.after(() => u.controller.close()); await u.controller.init();
   assert.equal(u.controller.endpointConfirmed.qc, false); assert.equal(u.el("qc-models").disabled, false);
-  const value = { ...catalog(), endpoint_kind: "coding_plan", reference: "https://docs.bigmodel.cn/cn/coding-plan/overview.md" };
+  const value = { ...catalog(), models: ["glm-5.4", "glm-5.3-flash", "glm-future-fixture"], details: {"glm-5.3-flash": detail("glm-5.3-flash")}, endpoint_kind: "coding_plan", reference: "https://docs.bigmodel.cn/cn/coding-plan/overview.md" };
   await fetchList(u, "qc", value);
   assert.equal(u.window.confirms.length, 0); assert.equal(u.controller.endpointConfirmed.qc, false);
   assert.equal(JSON.parse(u.f.posts("/v1/models")[0].body).endpoint_confirmed, false);
-  assert.deepEqual(u.controller.modelOptions.qc.models, ["glm-5.3", "glm-5.3-flash"]);
+  assert.deepEqual(u.controller.modelOptions.qc.models, value.models);
   await pick(u, "qc", "glm-5.3-flash · API ID: glm-5.3-flash");
   assert.equal(Number(u.el("qc-max-tokens").value), 131072);
-  assert.match(u.el("qc-endpoint-notice").textContent, /Coding Plan.*不含 FlashX.*不证明底层模型相同/);
+  assert.match(u.el("qc-endpoint-notice").textContent, /Coding Plan/);
   u.f.publicConfig.credentials.glm = true;
   u.controller.credentials.glm = true;
   u.el("glm-key").value = u.controller.loadedKeys.glm = "synthetic-coding-plan-key";
@@ -362,7 +362,7 @@ test("Coding Plan cannot receive a standard endpoint catalog or standard static 
   await u.el("qc-base-url").emit("input"); await u.el("qc-model").emit("change");
   assert.equal(Bridge.modelMaximum(u.controller.modelContext("qc")), null);
   await fetchList(u, "qc", catalog());
-  assert.equal(u.controller.modelOptions.qc, null); assert.match(u.el("message").textContent, /端点类型.*不符/);
+  assert.equal(u.controller.modelOptions.qc, null); assert.match(u.el("message").textContent, /端点.*不匹配/);
   assert.equal(u.el("qc-model").value, "glm-5.3-flashx");
 });
 
@@ -401,9 +401,9 @@ test("bundled candidates appear immediately on open, then auto-refresh asynchron
   const u = blank(); t.after(() => u.controller.close()); await u.controller.init();
   assert.ok(u.controller.modelOptions.qc); assert.equal(u.controller.modelOptions.qc.source, "bundled_catalog");
   assert.equal(u.controller.modelOptions.qc.endpoint_kind, "coding_plan");   // fresh glm drafts default to Coding Plan
-  assert.deepEqual(u.controller.modelOptions.qc.models, ["glm-5.3", "glm-5.3-flash"]);
+  assert.deepEqual(u.controller.modelOptions.qc.models, ["glm-5.4", "glm-5.3", "glm-5.3-flash"]);
   assert.equal(u.f.posts("/v1/models").length, 0); assert.equal(u.f.posts("/v1/config").length, 0);
-  assert.equal(u.el("qc-model-options").children.length, 2);
+  assert.equal(u.el("qc-model-options").children.length, 3);
   assert.match(u.el("qc-model-notice").textContent, /内置官方文档候选（离线快照，不是账号可用清单）/);
   // The async refresh fires on the poll for BOTH glm roles, keeps the seed
   // visible until its answer lands, and merges into one request per identity.
@@ -492,7 +492,7 @@ test("markup version references are generated from manifest.json, never hand-cop
   for (const phase of ["qc", "zh"]) {
     assert.equal([...markup.matchAll(new RegExp(`id="${phase}-maximum"`, "g"))].length, 1);
     assert.ok(markup.includes(`id="${phase}-maximum-notice"`));
-    assert.ok(markup.includes(`id="${phase}-plan"`));          // explicit ZCode subscription picker
+    assert.ok(!markup.includes(`id="${phase}-plan"`));
   }
 });
 

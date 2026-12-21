@@ -1,4 +1,4 @@
-# Library Sync standalone export; LicensePending. See release/BUILD.md.
+# Library Sync standalone export; Original source MIT; bundled distribution AGPL. See release/DISTRIBUTION_LICENSE.md.
 from __future__ import annotations
 import argparse
 import datetime as dt
@@ -21,7 +21,7 @@ from common import REPORTS, add_common_args, year_of, zotero_data_dir, sha256
 API = 'http://127.0.0.1:23119/api/users/0'
 import library_qa
 from library_qa import label_image_paragraph
-from library_paths import LIBRARY as LIB, GLOSSARY, MINERU_OUT
+from library_paths import LIBRARY as LIB, GLOSSARY
 SUFFIXES = ('_ZH', '_EN', '_MD', '_Note')
 CJK = re.compile('[一-鿿]')
 KANA = re.compile('[\\u3041-\\u3096\\u30a1-\\u30fa]')
@@ -29,10 +29,9 @@ CACHE = REPORTS / '_cache'
 SNAPSHOT = CACHE / 'zotero_snapshot.json'
 FAIL_MEMO = CACHE / 'sync_failures.json'
 CODEX_FLAG = CACHE / '_codex_exhausted.txt'
-QC_TRASH = LIB / '.trash' / f"qc_glm_{dt.date.today().strftime('%Y%m%d')}"
+QC_TRASH = LIB / '.trash' / f'qc_glm_{dt.date.today().strftime('%Y%m%d')}'
 STOP_FILE = CACHE / 'sync_stop.txt'
 NO_TRANSLATE_LIST = REPORTS / 'sync_no_translate.txt'
-PREPARSED_CSV = REPORTS / 'mineru_preparsed.csv'
 FALLBACK_MODEL = 'bigmodel/glm-5.3-flash'
 STALE_LOCK_HOURS = {'md': 2.0, 'zh': 12.0, 'qc': 6.0}
 MAX_FAILS = 3
@@ -53,7 +52,7 @@ def load_zotero(log=print, snapshot_max_age: int=0) -> tuple[dict, dict, dict]:
     if snapshot_max_age > 0 and SNAPSHOT.is_file() and (time.time() - SNAPSHOT.stat().st_mtime < snapshot_max_age * 60):
         snap = json.loads(SNAPSHOT.read_text(encoding='utf-8'))
         items, cols_raw = (snap['items'], snap['collections'])
-        log(f"- Zotero snapshot from {snap.get('time')} (younger than {snapshot_max_age} min)")
+        log(f'- Zotero snapshot from {snap.get('time')} (younger than {snapshot_max_age} min)')
         return _index_zotero(items, cols_raw)
     try:
         items = api_all('/items')
@@ -69,7 +68,7 @@ def load_zotero(log=print, snapshot_max_age: int=0) -> tuple[dict, dict, dict]:
         if not SNAPSHOT.is_file():
             raise
         snap = json.loads(SNAPSHOT.read_text(encoding='utf-8'))
-        log(f"!! Zotero API unavailable ({str(e)[:80]}); using snapshot from {snap.get('time')}")
+        log(f'!! Zotero API unavailable ({str(e)[:80]}); using snapshot from {snap.get('time')}')
         items, cols_raw = (snap['items'], snap['collections'])
     return _index_zotero(items, cols_raw)
 
@@ -93,8 +92,9 @@ def col_path(cols: dict, key: str) -> str:
         key = c.get('parentCollection') or ''
     return '/'.join(reversed(parts))
 
-def primary_pdf(item_key: str, ck: str, atts: dict) -> Path | None:
-    storage = zotero_data_dir() / 'storage'
+def primary_pdf(item_key: str, ck: str, atts: dict, *, storage=None) -> Path | None:
+    if storage is None:
+        storage = zotero_data_dir() / 'storage'
     pdfs = [a for a in atts.get(item_key, []) if a.get('contentType') == 'application/pdf' and a.get('linkMode') in ('imported_file', 'imported_url') and a.get('filename')]
     if not pdfs:
         return None
@@ -107,6 +107,15 @@ def primary_pdf(item_key: str, ck: str, atts: dict) -> Path | None:
         if p.is_file():
             return p
     return None
+
+def chinese_full_text(data, folder, ck):
+    title = data.get('title') or ''
+    return (data.get('language') or '').lower().startswith('zh') or (bool(CJK.search(title)) and (not KANA.search(title))) or (folder / f'{ck}_MD.md').is_file()
+
+def paper_files_present(folder, ck, lang_zh):
+    has = {suffix: (folder / f'{ck}{suffix}.md').is_file() for suffix in SUFFIXES}
+    has['_FULL'] = has['_MD' if lang_zh else '_EN']
+    return has
 
 def front_matter(text: str) -> tuple[dict, str, str]:
     m = re.match('---\\r?\\n(.*?)\\r?\\n---\\r?\\n?', text, re.S)
@@ -155,9 +164,9 @@ def creators_str(cr: list[dict]) -> str:
 
 def info_callout(d: dict, ck: str, key: str) -> str:
     pub = d.get('publicationTitle') or d.get('proceedingsTitle') or d.get('bookTitle') or d.get('university') or d.get('repository') or ''
-    vol = ' '.join((x for x in (d.get('volume') and f"{d['volume']}", d.get('issue') and f"({d['issue']})", d.get('pages') and f"{d['pages']}") if x))
+    vol = ' '.join((x for x in (d.get('volume') and f'{d['volume']}', d.get('issue') and f'({d['issue']})', d.get('pages') and f'{d['pages']}') if x))
     doi = d.get('DOI') or ''
-    return f"> [!info] 论文信息\n> **citekey**：{ck}\n> **题名**：{d.get('title', '')}\n> **作者**：{creators_str(d.get('creators', []))}\n> **年份 / 来源**：{year_of(d)} / {pub} {vol}\n> **DOI**：{doi}\n> **Zotero**：[打开条目](zotero://select/library/items/{key})\n"
+    return f'> [!info] 论文信息\n> **citekey**：{ck}\n> **题名**：{d.get('title', '')}\n> **作者**：{creators_str(d.get('creators', []))}\n> **年份 / 来源**：{year_of(d)} / {pub} {vol}\n> **DOI**：{doi}\n> **Zotero**：[打开条目](zotero://select/library/items/{key})\n'
 
 def lock_path(folder: Path, step: str) -> Path:
     return folder / f'.sync_{step}.lock'
@@ -166,7 +175,7 @@ _windows_locks = {}
 def acquire(folder: Path, step: str, worker: str) -> bool:
     folder.mkdir(parents=True, exist_ok=True)
     p = lock_path(folder, step)
-    if os.name == 'nt':
+    if os.name == 'nt' or sys.platform == 'darwin':
         from library_sync import guarded_file, release_legacy_paper_lock
         for attempt in range(2):
             handle = guarded_file(p, writable=True, create=True, delete_on_close=True)
@@ -177,7 +186,11 @@ def acquire(folder: Path, step: str, worker: str) -> bool:
                     continue
                 return False
             try:
-                stream.write(f"{worker} {dt.datetime.now().isoformat(timespec='seconds')}".encode())
+                payload = f'{worker} {dt.datetime.now().isoformat(timespec='seconds')}'.encode()
+                if sys.platform == 'darwin':
+                    from library_progress import process_identity
+                    payload = json.dumps({'schema': 1, 'kind': 'library-sync-step-lock', 'worker': worker, 'owner': process_identity(os.getpid())}).encode('utf-8')
+                stream.write(payload)
                 stream.flush()
                 _windows_locks[p] = (worker, handle)
             except BaseException:
@@ -187,7 +200,7 @@ def acquire(folder: Path, step: str, worker: str) -> bool:
     for _ in range(2):
         try:
             fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.write(fd, f"{worker} {dt.datetime.now().isoformat(timespec='seconds')}".encode('utf-8'))
+            os.write(fd, f'{worker} {dt.datetime.now().isoformat(timespec='seconds')}'.encode('utf-8'))
             os.close(fd)
             return True
         except FileExistsError:
@@ -205,7 +218,7 @@ def acquire(folder: Path, step: str, worker: str) -> bool:
 
 def release(folder: Path, step: str, worker: str) -> None:
     p = lock_path(folder, step)
-    if os.name == 'nt':
+    if os.name == 'nt' or sys.platform == 'darwin':
         entry = _windows_locks.get(p)
         if entry and entry[0] == worker:
             del _windows_locks[p]
@@ -305,7 +318,7 @@ class Backend:
                 return text
             except CodexQuotaError as e:
                 CODEX_FLAG.parent.mkdir(parents=True, exist_ok=True)
-                CODEX_FLAG.write_text(f"{dt.datetime.now().isoformat(timespec='seconds')} {e}", encoding='utf-8')
+                CODEX_FLAG.write_text(f'{dt.datetime.now().isoformat(timespec='seconds')} {e}', encoding='utf-8')
                 self.log(f'!! codex quota exhausted -> rest of this run uses {FALLBACK_MODEL}: {str(e)[:200]}')
                 self.model = FALLBACK_MODEL
             except CodexError as e:
@@ -322,6 +335,8 @@ class Backend:
 
 def select_backends(args, log):
     steps = set(getattr(args, 'steps', 'qc,zh').split(','))
+    if 'md' in steps and getattr(args, 'pdf_mode', 'local') in ('hybrid', 'vision'):
+        steps.add('qc')
     roles = tuple((role for role in ('qc', 'zh') if role in steps))
     if not roles:
         return (None, None)
@@ -417,7 +432,7 @@ def translate_chunk(paras: list[str], glossary: str, be: Backend) -> list[str]:
                 out.append('*（此段模型拒绝翻译，见上方原文）*')
         return out
     raise RuntimeError(last_err)
-STALL_RE = re.compile('稍后|正在核对|正在处理|正在读取|请稍等|will provide|let me (check|read)|checking the', re.I)
+from library_qa import STALL as STALL_RE
 IMG_LINK = re.compile('!\\[[^\\]]*\\]\\([^)]+\\)')
 REF_HEADING = re.compile('^#{1,6}\\s*\\**\\s*(references?( and notes| cited)?|reference list|bibliography|literature cited|works cited|notes and references|参\\s*考\\s*文\\s*献|引\\s*用\\s*文\\s*献)\\s*\\**\\s*$', re.I | re.M)
 NEXT_HEADING = re.compile('(?m)^#{1,6}\\s+\\S')
@@ -442,6 +457,18 @@ def split_reference_block(en_body: str) -> list[tuple[str, bool]]:
         segs.append((en_body[nxt.start():], True))
         return segs
 
+def failed_request_location(error, source_text, source_path, role):
+    anchor = getattr(error, 'request_anchor', '')
+    if not isinstance(anchor, str) or not anchor.strip():
+        return ''
+    pos = source_text.find(anchor)
+    if pos < 0 or source_text.find(anchor, pos + 1) >= 0:
+        return ''
+    line = source_text.count('\n', 0, pos) + 1
+    original = source_text.splitlines()[line - 1]
+    digest = hashlib.sha256(original.encode('utf-8')).hexdigest()
+    return f'!! request_location {role} {line} {digest} {source_path.name}'
+
 def build_zh(en_body: str, d: dict, ck: str, key: str, be: Backend, glossary_rows, *, parallel: int | None=None, chunk_cache: Path | bool | None=None) -> str:
     from concurrent.futures import ThreadPoolExecutor
     from glm_concurrency import positive_int, translate_cached
@@ -449,12 +476,38 @@ def build_zh(en_body: str, d: dict, ck: str, key: str, be: Backend, glossary_row
     if getattr(be, 'is_codex', False) or getattr(be, 'is_claude', False):
         workers = 1
     cache_dir = None if chunk_cache is False else Path(chunk_cache) if chunk_cache is not None else CACHE / 'zh_chunks'
+    import threading
+    lock = threading.Lock()
+    remaining = 4
 
-    def run_chunk(paras):
-        return translate_cached(paras, glossary_for('\n'.join(paras), glossary_rows), be, translate_chunk, cache_dir)
+    def run_chunk(paras, depth=0):
+        nonlocal remaining
+        from glm_concurrency import atomic_json, _digest
+        glossary = glossary_for('\n'.join(paras), glossary_rows)
+        identity = getattr(be, 'cache_identity', None)
+        marker = cache_dir / ('split-' + _digest(['zh-split-v1', identity, glossary, paras]) + '.json') if identity and cache_dir is not None else None
+        if not (marker and depth < 3 and (len(paras) > 1) and marker.is_file()):
+            try:
+                return translate_cached(paras, glossary, be, translate_chunk, cache_dir, split_recovery=len(paras) > 1 and depth < 3)
+            except Exception as exc:
+                exc.request_anchor = paras[0]
+                code = getattr(exc, 'code', '')
+                recoverable = str(exc).startswith('translation missing paragraphs or unparseable envelopes') or code == 'empty_content' or (code == 'incomplete_completion' and getattr(exc, 'finish_reason', None) == 'length')
+                with lock:
+                    if not recoverable or depth >= 3 or len(paras) < 2 or (not remaining):
+                        raise
+                    remaining -= 1
+                if marker:
+                    atomic_json(marker, {'schema': 1, 'reason': code or 'paragraph_count'})
+        mid = len(paras) // 2
+        be.log(f'  zh: 分块未对齐或响应不完整，仅拆分本块重试（{mid} + {len(paras) - mid} 段）')
+        return run_chunk(paras[:mid], depth + 1) + run_chunk(paras[mid:], depth + 1)
+
+    def passthrough_panel(paragraph):
+        return label_image_paragraph(paragraph) or library_qa.bare_panel_labels(paragraph)
 
     def emit(groups):
-        keeps = [[p for p in group if not label_image_paragraph(p)] for group in groups]
+        keeps = [[p for p in group if not passthrough_panel(p)] for group in groups]
         todo = [keep for keep in keeps if keep]
         if workers > 1 and len(todo) > 1:
             with ThreadPoolExecutor(max_workers=min(workers, len(todo))) as pool:
@@ -470,13 +523,13 @@ def build_zh(en_body: str, d: dict, ck: str, key: str, be: Backend, glossary_row
             pos += 1
             k = 0
             for p in group:
-                if label_image_paragraph(p):
+                if passthrough_panel(p):
                     pairs.append((p, None))
                 else:
                     pairs.append((p, zh[k]))
                     k += 1
         return pairs
-    out = [f"# {d.get('title', ck)}", '', info_callout(d, ck, key), '']
+    out = [f'# {d.get('title', ck)}', '', info_callout(d, ck, key), '']
     for seg, translate in split_reference_block(en_body):
         if not translate:
             if seg.strip():
@@ -512,7 +565,7 @@ QA_SOURCE_BUDGET = re.compile('(?m)^[ \\t]*(?:#{1,6}[ \\t]*)?(\\[\\d+\\]|【\\d+
 
 def lock_owned(folder: Path, step: str, worker: str) -> bool:
     p = lock_path(folder, step)
-    if os.name == 'nt':
+    if os.name == 'nt' or sys.platform == 'darwin':
         entry = _windows_locks.get(p)
         return bool(entry and entry[0] == worker)
     try:
@@ -759,7 +812,7 @@ def repair_zh(folder: Path, ck: str, full_name: str, codes, worker: str, backend
             remaining = sorted({e['code'] for e in result['errors']})
             repairs.append(f'retranslated {regenerated} invalid units')
     if remaining:
-        return (False, f"repaired text still fails translation QA ({','.join(remaining)}); existing bytes kept")
+        return (False, f'repaired text still fails translation QA ({','.join(remaining)}); existing bytes kept')
     if sha256(src) != en_digest or sha256(zh_path) != zh_digest or (not lock_owned(folder, 'zh', worker)):
         return (False, 'EN/ZH changed during repair or lock lost; nothing published, retried next run')
     base = CACHE / 'zh_repair_backups' / ck / f'{dt.datetime.now():%Y%m%d_%H%M%S}_{zh_digest[:16]}'
@@ -772,7 +825,7 @@ def repair_zh(folder: Path, ck: str, full_name: str, codes, worker: str, backend
         shutil.copy2(zh_path, base / zh_path.name)
         (base / 'meta.json').write_text(json.dumps({'citekey': ck, 'worker': worker, 'time': dt.datetime.now().isoformat(timespec='seconds'), 'preimage_sha256': zh_digest, 'source_sha256': en_digest, 'repaired_sha256': hashlib.sha256(candidate.encode('utf-8')).hexdigest(), 'repairs': repairs, 'qa_codes_before': sorted(codes)}, ensure_ascii=False, indent=1), encoding='utf-8')
     except OSError as e:
-        return (False, f"backup under {CACHE / 'zh_repair_backups'} failed ({e}); nothing published")
+        return (False, f'backup under {CACHE / 'zh_repair_backups'} failed ({e}); nothing published')
     if sha256(src) != en_digest or sha256(zh_path) != zh_digest or (not lock_owned(folder, 'zh', worker)):
         return (False, 'EN/ZH changed while backing up; nothing published')
     tmp = zh_path.with_name(f'.{zh_path.name}.{os.getpid()}.tmp')
@@ -787,6 +840,25 @@ def repair_zh(folder: Path, ck: str, full_name: str, codes, worker: str, backend
     finally:
         tmp.unlink(missing_ok=True)
     return (True, '; '.join(repairs))
+
+def write_new_fulltext(target, text):
+    with tempfile.NamedTemporaryFile('w', encoding='utf8', newline='\n', dir=target.parent, prefix='.parse-', suffix='.tmp', delete=False) as tmp:
+        staged = Path(tmp.name)
+        try:
+            tmp.write(text)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        except BaseException:
+            tmp.close()
+            staged.unlink(missing_ok=True)
+            raise
+    try:
+        if os.name == 'nt':
+            os.rename(staged, target)
+        else:
+            os.link(staged, target)
+    finally:
+        staged.unlink(missing_ok=True)
 
 def pause_boundary(apply, log):
     request = os.environ.get('LIBRARY_SYNC_PAUSE_FILE')
@@ -807,7 +879,7 @@ def main() -> int:
     ap.add_argument('--codex-effort', default='medium', help='reasoning effort for codex/<model> (translation does not need xhigh)')
     ap.add_argument('--claude-effort', default='high', help='effort for claude/<model> (Claude Code CLI: low, medium, high, xhigh, max)')
     ap.add_argument('--retry-failed', action='store_true', help='also take items that failed MAX_FAILS times (the fail memo is still updated); for a one-off retry with --only/--only-list')
-    ap.add_argument('--mineru-lang', default='en')
+    ap.add_argument('--pdf-mode', choices=('local', 'hybrid', 'vision'), default='local')
     ap.add_argument('--fresh-source', action='store_true', help='ignore historical pre-parsed exports for explicitly replaced source PDFs')
     ap.add_argument('--worker-id', default=f'w{os.getpid()}', help='name written into per-item lock files')
     ap.add_argument('--require-qc', action='store_true', default=True, help='translate only full texts that carry the `qc:` marker (default since 2026-09-17; a paper proof-read in this run is translated right after)')
@@ -837,7 +909,7 @@ def main() -> int:
         if not isinstance(snap.get('items'), list) or not isinstance(snap.get('collections'), list):
             raise ValueError('invalid explicit Zotero snapshot')
         reg, atts, cols = _index_zotero(snap['items'], snap['collections'])
-        L(f"- Explicit verified snapshot: {a.snapshot.name} ({snap.get('time')})")
+        L(f'- Explicit verified snapshot: {a.snapshot.name} ({snap.get('time')})')
     else:
         reg, atts, cols = load_zotero(L, a.snapshot_max_age)
     wanted, root_rank = (None, {})
@@ -875,11 +947,12 @@ def main() -> int:
     targets.sort(key=lambda t: (t[0], t[2].get('citationKey', '')))
     rank_of = {k: r for r, k, _ in targets}
     targets = [(k, d) for _, k, d in targets]
-    L(f"# sync {stamp}  mode={('APPLY' if a.apply else 'DRY-RUN')}  targets={len(targets)}  steps={sorted(steps)}  worker={a.worker_id}  model={('API profiles (see per-role backends)' if a.api_config else a.model or 'default')}" + (f'  only-list={Path(a.only_list).name} ({len(only_list)})' if only_list is not None else ''))
-    folders = scan_library()
+    L(f'# sync {stamp}  mode={('APPLY' if a.apply else 'DRY-RUN')}  targets={len(targets)}  steps={sorted(steps)}  worker={a.worker_id}  model={('API profiles (see per-role backends)' if a.api_config else a.model or 'default')}' + (f'  only-list={Path(a.only_list).name} ({len(only_list)})' if only_list is not None else ''))
+    folders = scan_library() if 'folders' in steps else {}
+    storage = zotero_data_dir() / 'storage'
     glossary_rows = load_glossary() if 'zh' in steps else []
-    skip_zh = {l.strip() for l in NO_TRANSLATE_LIST.read_text(encoding='utf-8').splitlines() if l.strip() and (not l.startswith('#'))} if NO_TRANSLATE_LIST.is_file() else set()
-    fails = load_fails()
+    skip_zh = {l.strip() for l in NO_TRANSLATE_LIST.read_text(encoding='utf-8').splitlines() if l.strip() and (not l.startswith('#'))} if 'zh' in steps and NO_TRANSLATE_LIST.is_file() else set()
+    fails = load_fails() if steps.intersection({'md', 'qc', 'zh'}) else {}
     stats = defaultdict(int)
     todo_md, todo_zh, todo_note, todo_qc, renames = ([], [], [], [], [])
     todo_zh_repair: list[tuple] = []
@@ -890,8 +963,7 @@ def main() -> int:
         ck = d['citationKey']
         tags = {t['tag'] for t in d.get('tags', [])}
         folder = LIB / 'papers' / ck
-        ttl = d.get('title') or ''
-        lang_zh = (d.get('language') or '').lower().startswith('zh') or (bool(CJK.search(ttl)) and (not KANA.search(ttl))) or (folder / f'{ck}_MD.md').is_file()
+        lang_zh = chinese_full_text(d, folder, ck)
         old = folders.get(key)
         if 'folders' in steps and old and (old != folder):
             renames.append((old, folder))
@@ -914,11 +986,10 @@ def main() -> int:
                     except OSError as e:
                         L(f'!! rename failed {old.name} -> {ck}: {e}')
         full_name = f'{ck}_MD.md' if lang_zh else f'{ck}_EN.md'
-        has = {s: (folder / f'{ck}{s}.md').is_file() for s in SUFFIXES}
-        has['_FULL'] = (folder / full_name).is_file()
-        pdf = primary_pdf(key, ck, atts)
+        has = paper_files_present(folder, ck, lang_zh)
+        pdf = primary_pdf(key, ck, atts, storage=storage)
         qc_ok = True
-        if ('qc' in steps or a.require_qc) and has['_FULL']:
+        if ('qc' in steps or ('zh' in steps and a.require_qc)) and has['_FULL']:
             ffm, _, _ = front_matter((folder / full_name).read_text(encoding='utf-8', errors='ignore'))
             qc_ok = bool(ffm.get('qc'))
             if 'qc' in steps and (not qc_ok) and ('no-qc' not in tags):
@@ -950,26 +1021,25 @@ def main() -> int:
     if priority and todo_qc:
         todo_qc.sort(key=lambda t: t[1].get('citationKey') not in priority)
     if todo_md:
-        from mineru_client import MAX_PAGES_PER_FILE, page_count
-        todo_md.sort(key=lambda t: (page_count(t[2]) > MAX_PAGES_PER_FILE, rank_of.get(t[0], 99), t[1]['citationKey']))
+        todo_md.sort(key=lambda t: (rank_of.get(t[0], 99), t[1]['citationKey']))
 
     def _en_size(t):
         f = LIB / 'papers' / t[1]['citationKey'] / t[2]
         return f.stat().st_size if f.is_file() else 0
     todo_zh.sort(key=lambda t: (_en_size(t) > 400000, rank_of.get(t[0], 99), t[1]['citationKey']))
     L(f'- 文件夹改名：{len(renames)}' + (f'（例：{renames[0][0].name} → {renames[0][1].name}）' if renames else ''))
-    L(f'- 待生成全文 md（MinerU）：{len(todo_md)}；待质检 QC：{len(todo_qc)}（其中全文生成后再质检：{len(qc_after_md)}）；待翻译 ZH：{len(todo_zh)}（质检通过后再翻译：{len(zh_after_qc)}）；待本地修复 ZH：{len(todo_zh_repair)}；待建 Note：{len(todo_note)}；因多次失败跳过：{skipped_fail}；本地不翻译名单：{len(skip_zh)}')
+    L(f'- 待生成全文 md（PDF / {a.pdf_mode}）：{len(todo_md)}；待质检 QC：{len(todo_qc)}（其中全文生成后再质检：{len(qc_after_md)}）；待翻译 ZH：{len(todo_zh)}（质检通过后再翻译：{len(zh_after_qc)}）；待本地修复 ZH：{len(todo_zh_repair)}；待建 Note：{len(todo_note)}；因多次失败跳过：{skipped_fail}；本地不翻译名单：{len(skip_zh)}')
     for key, d, pdf, full_name in todo_md[:15]:
         L(f'  md: {full_name}  <- {pdf.name}')
     for key, d, full_name in todo_zh[:15]:
-        L(f"  zh: {d['citationKey']}_ZH.md")
+        L(f'  zh: {d['citationKey']}_ZH.md')
     for key, d, full_name, codes in todo_zh_repair[:15]:
-        L(f"  zh repair: {d['citationKey']}_ZH.md  ({','.join(codes)})")
+        L(f'  zh repair: {d['citationKey']}_ZH.md  ({','.join(codes)})')
     for key, d, full_name in todo_qc[:15]:
         L(f'  qc: {full_name}' + ('  (priority)' if d.get('citationKey') in priority else ''))
     generated, locked, consec, aborted = (0, 0, 0, '')
     qc_be = be = None
-    if a.apply and ('zh' in steps and (todo_zh or zh_after_qc) or ('qc' in steps and (todo_qc or qc_after_md))):
+    if a.apply and (a.pdf_mode != 'local' and todo_md and ('md' in steps) or ('zh' in steps and (todo_zh or zh_after_qc)) or ('qc' in steps and (todo_qc or qc_after_md))):
         qc_be, be = select_backends(a, L)
     if a.apply:
         for key, d in todo_note:
@@ -983,13 +1053,7 @@ def main() -> int:
             fm = yaml_block({'citekey': ck, 'zotero_key': key, 'doi': d.get('DOI') or '', 'title': d.get('title') or '', 'year': year_of(d), 'tags': ['paper'], 'created': dt.date.today().isoformat()})
             (folder / f'{ck}_Note.md').write_text(fm + f'\n# {ck}\n\n' + info_callout(d, ck, key) + '\n## 要点\n\n\n## 问题与想法\n\n\n## 关联文献\n\n', encoding='utf-8')
             stats['note'] += 1
-        preparsed = {}
-        if todo_md and PREPARSED_CSV.is_file():
-            import csv as _csv2
-            with open(PREPARSED_CSV, encoding='utf-8-sig', newline='') as f:
-                preparsed = {r['zotero_key']: r for r in _csv2.DictReader(f) if r.get('md') and Path(r['md']).is_file()}
-        if todo_md:
-            from mineru_client import DUP_SIGNATURE, has_dup_artifact, parse_pdf_any as parse_pdf
+        from library_pdf import parse as parse_pages, PausePDF
         for key, d, pdf, full_name in todo_md:
             if pause_boundary(a.apply, L):
                 return 75
@@ -1009,53 +1073,43 @@ def main() -> int:
             try:
                 if (folder / full_name).is_file():
                     continue
-                pre = None if a.fresh_source else preparsed.get(key)
-                parse_name = ck + ('_source_' + sha256(pdf)[:16] if a.fresh_source else '')
-                src_tag = 'mineru'
                 try:
-                    if pre:
-                        md = Path(pre['md'])
-                        src_tag = f"mineru (pre-parsed {pre['method']} {pre['score']}: {md})"
-                    else:
-                        md = parse_pdf(pdf, MINERU_OUT / parse_name, a.mineru_lang if not (d.get('language') or '').startswith('zh') else 'ch')
-                except Exception as e:
-                    transient = bool(re.search('API error|HTTP|timeout|Connection|429|upload failed|URLError|RemoteDisconnected|Max retries', str(e), re.I))
-                    L(f'!! MinerU failed {ck}: {e}' + ('  [transient, not memoized]' if transient else ''))
+                    digest = sha256(pdf)
+                    body, pages = parse_pages(pdf, mode=a.pdf_mode, backend=qc_be, cache=CACHE / 'pdf_pages', log=L, pause=lambda: pause_boundary(a.apply, L))
+                    if sha256(pdf) != digest:
+                        raise RuntimeError('正本在解析期间发生变化')
+                    src_tag = 'local PDF / PyMuPDF'
+                    if any((page['source'].startswith('vision') for page in pages)):
+                        src_tag += ' + ' + qc_be.model
+                except PausePDF:
+                    return 75
+                except Exception as exc:
+                    L(f'!! PDF failed {ck}: {str(exc)[:360]}')
                     stats['md_failed'] += 1
-                    if not transient:
-                        record_fail(ck, 'md', e)
-                    consec += 1
-                    if consec >= MAX_FAILS:
-                        L(f'!! {consec} consecutive MinerU failures, aborting run')
-                        aborted = 'md'
-                        break
                     continue
-                body = md.read_text(encoding='utf-8', errors='ignore')
-                if not pre and (has_dup_artifact(body) >= DUP_SIGNATURE[1] or len(re.findall('[\\x01-\\x05]', body)) > 5):
-                    try:
-                        md = parse_pdf(pdf, MINERU_OUT / (parse_name + '_ocr'), a.mineru_lang if not (d.get('language') or '').startswith('zh') else 'ch', ocr=True)
-                        body = md.read_text(encoding='utf-8', errors='ignore')
-                        L(f'  md: {ck} re-parsed with OCR (broken PDF text layer: sub/sup duplication or symbol-font control characters)')
-                    except Exception as e:
-                        L(f'!! OCR re-parse failed {ck}, keeping the text-layer version: {e}')
-                asset_rel = 'assets' + ('/source_' + sha256(pdf)[:16] if a.fresh_source else '')
-                (folder / asset_rel).mkdir(parents=True, exist_ok=True)
-                img_dir = Path(pre['images']) if pre and pre.get('images') else md.parent / 'images'
-                for img in img_dir.glob('*') if img_dir.is_dir() else []:
-                    shutil.copy2(img, folder / asset_rel / img.name)
-                body = re.sub('\\]\\(images/', '](' + asset_rel + '/', body)
+                image_meta = {'image_policy': 'manual_figures', 'managed_images': '[]'}
                 n_cjk = len(CJK.findall(body))
                 if full_name.endswith('_EN.md') and n_cjk > 0.25 * max(1, n_cjk + len(re.findall('[A-Za-z]', body))) and (len(KANA.findall(body)) < 5):
                     full_name = f'{ck}_MD.md'
                     L(f'  md: {ck} body is Chinese -> {full_name} (set language=zh in Zotero to make this explicit)')
-                fm = yaml_block({'citekey': ck, 'zotero_key': key, 'doi': d.get('DOI') or '', 'title': d.get('title') or '', 'source': src_tag, 'source_pdf': pdf.name, 'source_sha256': sha256(pdf), 'generated': dt.date.today().isoformat()})
+                fm = yaml_block({'citekey': ck, 'zotero_key': key, 'doi': d.get('DOI') or '', 'title': d.get('title') or '', 'source': src_tag, 'source_pdf': pdf.name, 'source_sha256': sha256(pdf), 'generated': dt.date.today().isoformat(), **image_meta})
                 body = fix_latex_spacing.fix_text(body)[0]
-                (folder / full_name).write_text(fm + '\n' + body, encoding='utf-8')
+                try:
+                    if pause_boundary(a.apply, L):
+                        return 75
+                    if sha256(pdf) != digest or any(((folder / f'{ck}_{suffix}.md').exists() for suffix in ('EN', 'MD'))):
+                        raise RuntimeError('PDF 或原文已在解析期间变更，保留现有内容')
+                    write_new_fulltext(folder / full_name, fm + '\n' + body)
+                except (OSError, RuntimeError) as exc:
+                    reason = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+                    L(f'!! PDF failed {ck}: {reason}，未替换原文')
+                    stats['md_failed'] += 1
+                    continue
                 stats['md'] += 1
                 md_done.append(key)
                 generated += 1
                 consec = 0
-                L(f'  md done: {full_name}' + ('  (pre-parsed)' if pre else ''))
+                L(f'  md done: {full_name} / {len(pages)} pages')
             finally:
                 release(folder, 'md', a.worker_id)
         for key in md_done:
@@ -1081,13 +1135,16 @@ def main() -> int:
                 locked += 1
                 continue
             try:
-                text = src.read_text(encoding='utf-8', errors='ignore')
+                import library_qc
+                original = sha256(src)
+                text = src.read_text(encoding='utf-8')
                 ffm, _, body = front_matter(text)
                 if ffm.get('qc'):
                     continue
                 t0 = time.time()
                 pdf = primary_pdf(key, ck, atts)
                 try:
+                    qc_pdf_hash = sha256(pdf) if pdf else None
                     pdf_text = qc_glm.pdf_norm(pdf) if pdf else ''
                 except Exception as e:
                     pdf_text = ''
@@ -1096,16 +1153,22 @@ def main() -> int:
                     L(f'  qc: {ck} has no usable PDF text layer; PDF guard off for this paper')
                 try:
                     qc_be.used_paper.clear()
-                    if a.api_config and pdf:
-                        cache_dir = CACHE / 'qc_chunks' / sha256(pdf)
-                        new_body, accepted, notes = qc_glm.qc_body(body, qc_be, pdf_text, cache_dir)
-                    else:
-                        new_body, accepted, notes = qc_glm.qc_body(body, qc_be, pdf_text)
+                    with library_qc.tracking(key, src, text, body, pdf) as session:
+                        if a.api_config and pdf:
+                            cache_dir = CACHE / 'qc_chunks' / qc_pdf_hash
+                            new_body, accepted, notes = qc_glm.qc_body(body, qc_be, pdf_text, cache_dir)
+                        else:
+                            new_body, accepted, notes = qc_glm.qc_body(body, qc_be, pdf_text)
                     unanswered = [x for x in notes if x.startswith('backend error')]
                     if unanswered:
                         raise RuntimeError(f'{len(unanswered)} chunk(s) got no answer from the backend: {unanswered[0][:120]}')
+                except library_qc.Paused:
+                    L('PAUSED: QC replies retained; no QC stamp written')
+                    return 75
                 except Exception as e:
                     L(f'!! qc failed {ck}: {e}')
+                    if (location := failed_request_location(e, text, src, 'qc')):
+                        L(location)
                     stats['qc_failed'] += 1
                     if not getattr(e, 'stop_workflow', False):
                         record_fail(ck, 'qc', e)
@@ -1116,6 +1179,8 @@ def main() -> int:
                         break
                     continue
                 if src.read_text(encoding='utf-8', errors='ignore') != text:
+                    if session:
+                        session.save(state='conflict', error='英文稿在质检期间已变化，保留你的编辑。')
                     L(f'!! qc discarded {ck}: {full_name} changed while it was being proof-read; left for a later run')
                     stats['qc_discarded'] += 1
                     continue
@@ -1123,8 +1188,23 @@ def main() -> int:
                 if new_body != body and (not (qc_backup / src.name).exists()):
                     qc_backup.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(src, qc_backup / src.name)
-                ffm['qc'] = f"{'+'.join(sorted(qc_be.used_paper)) or qc_be.model} {dt.date.today().isoformat()}"
-                src.write_text(yaml_block(ffm) + '\n' + new_body, encoding='utf-8')
+                ffm['qc'] = f'{'+'.join(sorted(qc_be.used_paper)) or qc_be.model} {dt.date.today().isoformat()}'
+                with tempfile.NamedTemporaryFile(dir=src.parent, delete=False, suffix='.qc.tmp') as stream:
+                    tmp = Path(stream.name)
+                try:
+                    tmp.write_text(yaml_block(ffm) + '\n' + new_body, encoding='utf-8')
+                    if session and session.request.exists():
+                        session.save(state='paused')
+                        return 75
+                    if sha256(src) != original or (pdf and sha256(pdf) != qc_pdf_hash):
+                        if session:
+                            session.save(state='conflict', error='文件已变化，未覆盖手改')
+                        raise RuntimeError('质检期间原稿或 PDF 已变化，已停止写入')
+                    os.replace(tmp, src)
+                finally:
+                    tmp.unlink(missing_ok=True)
+                if session:
+                    session.save(state='written', output_hash=sha256(src))
                 stats['qc'] += 1
                 qc_done.append(key)
                 stats['qc_fixes'] += len(accepted)
@@ -1168,13 +1248,15 @@ def main() -> int:
                 if (folder / f'{ck}_ZH.md').is_file():
                     continue
                 src_text = src.read_text(encoding='utf-8', errors='ignore')
-                _, _, body = front_matter(src_text)
+                source_fm, _, body = front_matter(src_text)
                 be.used_paper.clear()
                 t0 = time.time()
                 try:
                     zh = build_zh(body, d, ck, key, be, glossary_rows)
                 except Exception as e:
                     L(f'!! translation failed {ck}: {e}' + ('  [backend error]' if isinstance(e, BackendError) else ''))
+                    if (location := failed_request_location(e, src_text, src, 'zh')):
+                        L(location)
                     stats['zh_failed'] += 1
                     if not getattr(e, 'stop_workflow', False):
                         record_fail(ck, 'zh', e)
@@ -1184,7 +1266,7 @@ def main() -> int:
                         aborted = 'zh'
                         break
                     continue
-                fm = yaml_block({'citekey': ck, 'zotero_key': key, 'doi': d.get('DOI') or '', 'title': d.get('title') or '', 'source': 'translated by ' + '+'.join(sorted(be.used_paper)), 'generated': dt.date.today().isoformat()})
+                fm = yaml_block({'citekey': ck, 'zotero_key': key, 'doi': d.get('DOI') or '', 'title': d.get('title') or '', 'source': 'translated by ' + '+'.join(sorted(be.used_paper)), 'generated': dt.date.today().isoformat(), **{k: source_fm[k] for k in ('image_policy', 'managed_images') if k in source_fm}})
                 if src.read_text(encoding='utf-8', errors='ignore') != src_text:
                     L(f'!! zh {ck}: {full_name} changed while it was being translated; {ck}_ZH.md written from the earlier text, check its quote blocks')
                     stats['zh_source_changed'] += 1
@@ -1192,7 +1274,7 @@ def main() -> int:
                 stats['zh'] += 1
                 generated += 1
                 consec = 0
-                L(f"  zh done: {ck}_ZH.md  ({'+'.join(sorted(be.used_paper))}, {int(time.time() - t0)}s)")
+                L(f'  zh done: {ck}_ZH.md  ({'+'.join(sorted(be.used_paper))}, {int(time.time() - t0)}s)')
                 if not a.api_config and a.model and a.model.startswith('codex/') and (not be.is_codex):
                     L('- codex worker fell back to GLM; ending this run so the runner can retry Codex when its quota returns')
                     aborted = 'codex_fallback'
@@ -1251,7 +1333,7 @@ def main() -> int:
             full = f'{ck}_MD.md' if r['lang'] == 'zh' else f'{ck}_EN.md'
             if (folder / full).is_file():
                 links.append(f'[[papers/{ck}/{full[:-3]}|全文]]')
-            return f"- [[papers/{ck}/{ck}_Note|{ck}]] {(d.get('title') or '')[:90]} ({year_of(d)})" + (' · ' + ' · '.join(links) if links else '')
+            return f'- [[papers/{ck}/{ck}_Note|{ck}]] {(d.get('title') or '')[:90]} ({year_of(d)})' + (' · ' + ' · '.join(links) if links else '')
         (idx / 'all.md').write_text('# 全部文献\n\n' + '\n'.join((line(r) for r in status_rows)) + '\n', encoding='utf-8')
         by_col, by_year, by_journal, by_tag = (defaultdict(list), defaultdict(list), defaultdict(list), defaultdict(list))
         for r in status_rows:
@@ -1279,7 +1361,7 @@ def main() -> int:
             if history:
                 metrics = {'role': role, 'requests': len(history), 'models': sorted({x['model'] for x in history}), 'total_tokens': sum((x['usage']['total_tokens'] for x in history)) if all(('total_tokens' in x.get('usage', {}) for x in history)) else None, 'elapsed_request_seconds': round(sum((x['elapsed_seconds'] for x in history)), 3)}
                 L('API_USAGE ' + json.dumps(metrics, ensure_ascii=False))
-    L(f"SUMMARY {json.dumps(dict(stats), ensure_ascii=False)} pending_md={len(todo_md)} pending_qc={len(todo_qc)} pending_zh={len(todo_zh)} pending_zh_repair={len(todo_zh_repair)} skipped_fail={skipped_fail} locked={locked} aborted={aborted or 'none'} used={'+'.join(sorted(used_models)) or '-'}")
+    L(f'SUMMARY {json.dumps(dict(stats), ensure_ascii=False)} pending_md={len(todo_md)} pending_qc={len(todo_qc)} pending_zh={len(todo_zh)} pending_zh_repair={len(todo_zh_repair)} skipped_fail={skipped_fail} locked={locked} aborted={aborted or 'none'} used={'+'.join(sorted(used_models)) or '-'}')
     (REPORTS / f'sync_{stamp}.md').write_text('\n'.join(log) + '\n', encoding='utf-8')
     return 0
 if __name__ == '__main__':

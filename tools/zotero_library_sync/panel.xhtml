@@ -2,13 +2,13 @@
 <window xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul"
         xmlns:h="http://www.w3.org/1999/xhtml" id="library-sync-window"
         windowtype="library-sync:panel" title="Library Sync · 文献同步" width="1120" height="820">
-  <h:link rel="stylesheet" href="chrome://library-sync/content/panel.css?v=0.2.0-beta.15"/>
-  <script src="chrome://library-sync/content/bridge-client.js?v=0.2.0-beta.15"/>
-  <script src="chrome://library-sync/content/picker.js?v=0.2.0-beta.15"/>
-  <script src="chrome://library-sync/content/panel.js?v=0.2.0-beta.15"/>
+  <h:link rel="stylesheet" href="chrome://library-sync/content/panel.css?v=0.2.0-beta.25"/>
+  <script src="chrome://library-sync/content/bridge-client.js?v=0.2.0-beta.25"/>
+  <script src="chrome://library-sync/content/picker.js?v=0.2.0-beta.25"/>
+  <script src="chrome://library-sync/content/panel.js?v=0.2.0-beta.25"/>
   <h:main id="panel-scroll" tabindex="0" aria-label="Library Sync 可滚动设置面板">
     <h:header><h:div><h:h1>Library Sync <h:span>文献同步</h:span></h:h1>
-      <h:p id="panel-version">v0.2.0-beta.15 · 预演 → 确认 → 后台执行。请保持 Zotero 运行，以提供本地 API。</h:p>
+      <h:p id="panel-version">v0.2.0-beta.25 · 预演 → 确认 → 后台执行。请保持 Zotero 运行，以提供本地 API。</h:p>
       <h:p id="panel-boot" role="status">面板正在初始化；若长时间停留在此行，说明面板脚本未加载（升级后缓存残留时会出现），请关闭窗口重新打开，或重启 Zotero 后重试。</h:p></h:div>
       <h:div class="actions"><h:button id="jump-models" type="button">模型设置 ↓</h:button>
       <h:button id="close-panel" type="button">关闭面板</h:button></h:div></h:header>
@@ -17,16 +17,18 @@
     <h:section aria-labelledby="connection-title">
       <h:h2 id="connection-title">连接与路径</h:h2>
       <h:details id="paths-details"><h:summary>路径设置</h:summary><h:div class="paths"><h:label for="repo">后台程序目录（Repo）</h:label><h:input id="repo" type="text" spellcheck="false"/>
-        <h:label for="pythonw">后台 Python（pythonw.exe）</h:label><h:input id="pythonw" type="text" spellcheck="false"/></h:div>
-      <h:p class="hint">程序目录须包含 tools\library_plugin_bridge.py，不是 Zotero 数据或 Obsidian 文献目录。pythonw.exe 用于隐藏命令行窗口、运行同步后台。只更新 XPI 不会安装这两个组件；已有用户沿用原路径，新用户先安装 Windows 后台包。</h:p>
+        <h:label for="pythonw">后台 Python（Windows: pythonw.exe / macOS: python3）</h:label><h:input id="pythonw" type="text" spellcheck="false"/></h:div>
+      <h:p class="hint">程序目录须包含 tools\library_plugin_bridge.py，不是 Zotero 数据或 Obsidian 文献目录。Windows 使用 pythonw.exe，macOS 使用专用环境的 python3 运行后台。只更新 XPI 不会安装这两个组件；已有用户沿用原路径，新用户先安装对应系统的后台包。</h:p>
       <h:div class="actions"><h:div class="action-control"><h:button id="save-paths" type="button">保存路径</h:button><h:small id="save-paths-reason" class="disabled-reason" hidden="hidden"/></h:div>
         </h:div></h:details><h:div class="actions"><h:div class="action-control"><h:button id="connect" type="button">连接 / 启动服务</h:button><h:small id="connect-reason" class="disabled-reason" hidden="hidden"/></h:div><h:span id="connection">尚未连接</h:span></h:div>
-      <h:p class="hint">仅保存这两个路径。启动服务不会开始同步；确认已有服务可用时直接复用。</h:p>
+      <h:p id="backend-status" class="hint" role="status">连接后显示插件与后台版本。</h:p>
+      <h:div class="action-control"><h:button id="restart-backend" type="button">更新 / 重启空闲后台</h:button><h:small id="restart-backend-reason" class="disabled-reason" hidden="hidden"/></h:div>
+      <h:p class="hint">启动服务不会开始同步。更新程序后可重启空闲后台；任务运行时禁止重启。旧版未完成的模型列表查询或连接测试可能取消，文献恢复记录保留。</h:p>
     </h:section>
     <h:section id="sync-page" aria-labelledby="scope-title">
       <h:h2 id="scope-title">文献范围与预演</h:h2>
       <h:div class="actions"><h:div class="action-control"><h:button id="select-items" type="button">选择当前条目</h:button><h:small id="select-items-reason" class="disabled-reason" hidden="hidden"/></h:div>
-        <h:div class="action-control"><h:button id="discover" type="button">检测新增（任意分类）</h:button><h:small id="discover-reason" class="disabled-reason" hidden="hidden"/></h:div><h:span id="scope">尚未选择文献范围</h:span></h:div>
+        <h:div class="action-control"><h:button id="discover" type="button">检测新增（任意分类）</h:button><h:small id="discover-reason" class="disabled-reason" hidden="hidden"/></h:div><h:button id="scan-next" type="button" hidden="hidden">继续检查下一页</h:button><h:span id="scope">尚未选择文献范围</h:span></h:div>
       <h:pre id="selection" class="compact">在 Zotero 中选择文献，再点击“选择当前条目”。</h:pre>
       <h:div class="action-control"><h:label class="translation-choice"><h:input id="refresh-source" type="checkbox" aria-describedby="refresh-source-help refresh-source-reason"/> 重新检测 / 更换全文 PDF</h:label><h:small id="refresh-source-reason" class="disabled-reason" hidden="hidden"/></h:div>
       <h:p id="refresh-source-help" class="hint">补全文或更换 PDF：在 Zotero 选中新 PDF 附件，点击“选择当前条目”，勾此项后预演；选父文献时由后台检测唯一的新 PDF。仅选择模式可用，自动发现会清除此项。旧 PDF 和批注保留为历史版本，旧原文 / 译文 / 图片移入可恢复归档，笔记保留；PDF 不变时不重跑。预演不会执行更换，核对后仍需“确认开始”。</h:p>
@@ -36,6 +38,13 @@
         <h:label>本次上限 <h:input id="limit" type="number" min="0" max="25" step="1" value="0"/></h:label>
         <h:span class="hint">0 = 不额外限制；按控制器预演决定。</h:span>
       </h:div></h:details>
+      <h:div class="actions" role="radiogroup" aria-label="PDF 解析方式">
+        <h:strong>PDF 解析方式</h:strong>
+        <h:label><h:input type="radio" name="pdf-mode" id="pdf-local" checked="checked"/> 本地文字</h:label>
+        <h:label><h:input type="radio" name="pdf-mode" id="pdf-hybrid"/> 仅疑难页交给视觉模型</h:label>
+        <h:label><h:input type="radio" name="pdf-mode" id="pdf-vision"/> 逐页交给视觉模型</h:label>
+      </h:div>
+      <h:p class="hint" id="pdf-hint">默认不上传页面。视觉模式会把相关整页图片发送给质检模型，需支持图片输入并可能计费。保留图注，不导出插图。</h:p>
       <h:p><h:label class="translation-choice"><h:input id="translate" type="checkbox" checked="checked"/> 本次生成中文翻译（默认开启）</h:label></h:p>
       <h:p class="hint">取消勾选：只生成原文、质检与笔记，仍自动校验、索引并提交 Git；结果在任务页与报告显示，不发送桌面通知。中文原文自动跳过翻译；不删除已有译文，不修改 Zotero 标签。</h:p>
       <h:div class="actions"><h:div class="action-control"><h:button id="preview" type="button" disabled="disabled">预演所选文献</h:button><h:small id="preview-reason" class="disabled-reason" hidden="hidden"/></h:div>
@@ -48,11 +57,43 @@
     </h:section>
     <h:section id="task-page" aria-labelledby="status-title" hidden="hidden">
       <h:div class="section-heading"><h:h2 id="status-title" tabindex="-1">当前任务</h:h2><h:div class="action-control"><h:button id="refresh" type="button">刷新状态</h:button><h:small id="refresh-reason" class="disabled-reason" hidden="hidden"/></h:div></h:div>
-      <h:div class="actions"><h:div class="action-control"><h:button id="current-task" type="button">返回当前任务</h:button><h:small id="current-task-reason" class="disabled-reason" hidden="hidden"/></h:div><h:div class="action-control"><h:button id="pause" type="button">完成当前步骤后暂停</h:button><h:small id="pause-reason" class="disabled-reason" hidden="hidden"/></h:div><h:div class="action-control"><h:button id="resume" type="button">继续未完成步骤</h:button><h:small id="resume-reason" class="disabled-reason" hidden="hidden"/></h:div><h:div class="action-control"><h:button id="recover-pause" type="button" hidden="hidden">恢复遗留暂停（证据核验）</h:button><h:small id="recover-pause-reason" class="disabled-reason" hidden="hidden"/></h:div><h:div class="action-control"><h:button id="resume-finalize" type="button">仅重试收尾</h:button><h:small id="resume-finalize-reason" class="disabled-reason" hidden="hidden"/></h:div></h:div>
-      <h:div class="action-control"><h:button id="view-resumed" type="button" hidden="hidden">查看已派发的恢复任务</h:button><h:small id="view-resumed-reason" class="disabled-reason" hidden="hidden"/></h:div><h:p id="task-notice" role="status" aria-live="polite"/><h:pre id="status-error" role="status" hidden="hidden"/><h:div class="action-control"><h:button id="copy-status" type="button" hidden="hidden" aria-describedby="status-select-help">复制诊断（脱敏）</h:button><h:small id="copy-status-reason" class="disabled-reason" hidden="hidden"/></h:div><h:p class="hint" id="status-select-help">状态与诊断文本可用鼠标选中、全选和键盘复制；也可点击“复制诊断”一键复制脱敏摘要（不含任何 Key）。暂停可能等待整篇 QC / 翻译步骤完成；不会终止进程。</h:p>
+      <h:div id="single-control" hidden="hidden"><h:p id="single-status" role="status"/><h:button id="single-pause" type="button">暂停单篇</h:button> <h:button id="single-stop" type="button">停止单篇并保留进度</h:button></h:div>
+      <h:div class="actions"><h:div class="action-control"><h:button id="current-task" type="button">返回当前任务</h:button><h:small id="current-task-reason" class="disabled-reason" hidden="hidden"/></h:div><h:div class="action-control"><h:button id="pause" type="button">暂停任务</h:button><h:small id="pause-reason" class="disabled-reason" hidden="hidden"/></h:div><h:div class="action-control"><h:button id="stop-qc" type="button">停止并保留进度</h:button><h:small id="stop-qc-reason" class="disabled-reason" hidden="hidden"/></h:div><h:div class="action-control"><h:button id="resume" type="button">继续未完成步骤</h:button><h:small id="resume-reason" class="disabled-reason" hidden="hidden"/></h:div><h:div class="action-control"><h:button id="recover-pause" type="button" hidden="hidden">恢复遗留暂停（证据核验）</h:button><h:small id="recover-pause-reason" class="disabled-reason" hidden="hidden"/></h:div><h:div class="action-control"><h:button id="resume-finalize" type="button">仅重试收尾</h:button><h:small id="resume-finalize-reason" class="disabled-reason" hidden="hidden"/></h:div></h:div>
+      <h:div class="action-control"><h:button id="view-resumed" type="button" hidden="hidden">查看已派发的恢复任务</h:button><h:small id="view-resumed-reason" class="disabled-reason" hidden="hidden"/></h:div><h:p id="task-notice" role="status" aria-live="polite"/><h:pre id="status-error" role="status" hidden="hidden"/><h:div class="action-control"><h:button id="copy-status" type="button" hidden="hidden" aria-describedby="status-select-help">复制诊断（脱敏）</h:button><h:small id="copy-status-reason" class="disabled-reason" hidden="hidden"/></h:div><h:p class="hint" id="status-select-help">状态与诊断文本可用鼠标选中、全选和键盘复制；也可点击“复制诊断”一键复制脱敏摘要（不含任何 Key）。暂停和停止都会保留进度，需手动继续。质检等待已发送的请求返回，其他阶段等待当前步骤结束。收到安全暂停提示后再关机。</h:p>
       <h:p id="summary">尚未读取状态</h:p><h:p id="report-path" class="path">报告路径：尚未记录</h:p>
       <h:div class="table-wrap"><h:table><h:thead><h:tr><h:th>文献 / key</h:th><h:th>题名</h:th><h:th>阶段</h:th><h:th>阶段耗时</h:th><h:th>验收 / 说明</h:th></h:tr></h:thead><h:tbody id="status-rows"/></h:table></h:div>
-      <h:section id="diagnosis-section" aria-labelledby="diagnosis-title" hidden="hidden"><h:div class="section-heading"><h:h3 id="diagnosis-title" tabindex="-1">单篇诊断与处置</h:h3><h:div class="action-control"><h:button id="diagnosis-close" type="button">收起诊断</h:button></h:div></h:div><h:p class="hint">点击上方每篇文献行的“详情”查看错误码翻译、失败阶段、证据、产物与可用处置。处置动作先预览再确认；需要人工处理的类别只给说明与复查，不提供假重试。</h:p><h:pre id="diagnosis-text">尚未选择文献。</h:pre><h:div id="diagnosis-remedies" class="actions"/><h:pre id="diagnosis-result" role="status" aria-live="polite"/></h:section>
+      <h:section id="diagnosis-section" aria-labelledby="diagnosis-title" hidden="hidden"><h:div class="section-heading"><h:h3 id="diagnosis-title" tabindex="-1">单篇诊断与处置</h:h3><h:div class="action-control"><h:button id="diagnosis-close" type="button">收起诊断</h:button></h:div></h:div><h:div class="actions"><h:button id="review-open" type="button" hidden="hidden">与模型处理这篇文献</h:button><h:div id="diagnosis-primary" class="actions"/></h:div>
+      <h:pre id="diagnosis-text">尚未选择文献。</h:pre>
+      <h:details id="diagnosis-more"><h:summary>其他处置</h:summary><h:div id="diagnosis-remedies" class="actions"/></h:details>
+      <h:details id="diagnosis-log"><h:summary>任务记录与日志</h:summary><h:pre id="diagnosis-history"/></h:details>
+      <h:pre id="diagnosis-result" role="status" aria-live="polite"/>
+      <h:section id="paper-review" hidden="hidden" aria-labelledby="review-title">
+        <h:h4 id="review-title">单篇文献对话</h:h4>
+        <h:p id="review-hint" class="hint">模型可按需读取本篇的中英文段落、验收记录和最近对话。直接告诉它要核对、修改或登记什么。</h:p>
+        <h:pre id="review-history" class="review-preview"/>
+        <h:pre id="review-evidence" class="review-preview" hidden="hidden"/>
+        <h:div id="review-options" class="actions"/>
+        <h:details><h:summary>查看段落和历史版本</h:summary>
+        <h:div class="actions"><h:label>文件版本（0 为正式文件） <h:input id="review-version" type="number" min="0" value="0"/></h:label>
+          <h:label>起始行 <h:input id="review-start" type="number" min="1" value="1"/></h:label>
+          <h:label>行数 <h:input id="review-count" type="number" min="1" max="120" value="16"/></h:label>
+          <h:button id="review-range" type="button">查看所选段落</h:button></h:div>
+        <h:p id="review-path" class="path"/><h:pre id="review-excerpt" class="review-preview"/>
+        </h:details>
+        <h:details><h:summary>查看完整 Markdown 文件</h:summary><h:pre id="review-full" class="review-preview"/></h:details>
+        <h:details id="review-diff-box"><h:summary>本轮修改对比</h:summary><h:pre id="review-diff" class="review-preview"/></h:details>
+        <h:label for="review-prompt">给这篇文献的指令或反馈</h:label>
+        <h:textarea id="review-prompt" rows="3" maxlength="6000" placeholder="例如：核对报错段落。译文准确就保留，有误就直接改。验收通过后登记并建索引，把原句和结果给我。"/>
+        <h:div class="actions"><h:label><h:input id="review-zh" name="review-role" type="radio" checked="checked"/> <h:span id="review-zh-label">翻译模型</h:span></h:label>
+          <h:label><h:input id="review-qc" name="review-role" type="radio"/> <h:span id="review-qc-label">质检模型</h:span></h:label>
+          <h:label id="review-pdf-label" hidden="hidden"><h:input id="review-pdf" type="checkbox"/> 修改须有 PDF 页码与原文证据</h:label>
+          <h:label id="review-continue-label" hidden="hidden"><h:input id="review-continue" type="checkbox"/> 延续未采用草稿并核对累计差异</h:label>
+          <h:label id="review-discuss-label"><h:input id="review-discuss" type="checkbox"/> 本轮只讨论或看草稿</h:label>
+          <h:button id="review-send" type="button">发送并按指令处理</h:button>
+          <h:button id="review-apply" type="button">预览采用此候选</h:button></h:div>
+        <h:p id="review-status" role="status" aria-live="polite"/>
+      </h:section>
+      </h:section>
       <h:details><h:summary>冻结配置与运行详情</h:summary><h:pre id="frozen-config">暂无本任务配置。</h:pre><h:pre id="status-text">每 3 秒只读刷新；关闭面板后后台 worker 继续。</h:pre></h:details>
       <h:div class="section-heading"><h:h3>最近任务</h:h3><h:div class="action-control"><h:button id="refresh-history" type="button">刷新历史</h:button><h:small id="refresh-history-reason" class="disabled-reason" hidden="hidden"/></h:div></h:div><h:p id="history-notice" class="hint">连接后只读加载最近任务。</h:p><h:div class="table-wrap"><h:table><h:thead><h:tr><h:th>任务</h:th><h:th>状态 / 阶段</h:th><h:th>开始 / 结束</h:th><h:th>操作</h:th></h:tr></h:thead><h:tbody id="history-rows"/></h:table></h:div>
     </h:section>
@@ -60,23 +101,21 @@
       <h:h2 id="models-title" tabindex="-1">模型设置</h:h2><h:p id="config-state">尚未读取配置。无配置时仍可查看运行状态。</h:p>
       <h:p id="draft-state" class="hint"/>
       <h:details><h:summary>参数说明与习惯预设来源</h:summary>
-        <h:p class="hint">QC 负责原文质检，ZH 负责中文翻译，两者独立设置。以下为插件内置的习惯预设模板（命名参考 ZCode / DeepSeek Harness「dsh」的常见用法）；不读取、不同步本机已装客户端的实时配置、账号或凭据，也不代表客户端当前配置，请按自身情况确认。只有点击“填入预设（保存后生效）”才覆盖当前角色草稿，不改另一角色；不会自动保存或启动任务，不读取其他客户端文件或凭据。</h:p>
+        <h:p class="hint">QC 负责原文质检，ZH 负责中文翻译，两者独立设置。选择预设会填入当前角色的草稿，点击“保存模型配置”后生效。</h:p>
         <h:p class="hint">预设的 thinking=enabled 依据官方说明，32768 输出上限及 1500 秒超时沿用本插件初始值，不代表客户端当前参数。预设使用官方 Chat Completions 地址；Anthropic 端点不能直接套用，Key 需在本插件独立配置。</h:p>
         <h:p class="hint">GLM-5.3 官方默认：thinking=enabled（不支持 disabled），reasoning_effort=max（可选 low / high / max），max_tokens=65536；最大输出 131072，上下文单独为 1M。temperature=1.0、top_p=0.95、do_sample=true；留空附加参数时由接口采用默认值。1500 秒是插件请求超时，不是模型官方参数默认。插件新模板与推荐默认为 thinking=enabled、effort=high（用户偏好，非官方默认、也非最高档）。打开或刷新不会自动套用预设；改变预设选择也不会改表单。点击填写仅覆盖当前角色草稿，需另点“保存模型配置”才生效。</h:p>
         <h:p class="hint">官方文档（2026-10-26 核对）：<h:button id="docs-glm53" type="button">GLM-5.3 模型与上下文</h:button> · <h:button id="docs-glm-request" type="button">GLM 请求参数</h:button> · <h:button id="docs-glm-thinking" type="button">GLM 思考与 effort</h:button> · <h:button id="docs-glm-params" type="button">GLM 参数与输出上限</h:button> · <h:button id="docs-deepseek-thinking" type="button">DeepSeek 思考</h:button> · <h:button id="docs-deepseek-request" type="button">DeepSeek 请求参数</h:button> · <h:button id="docs-deepseek-context" type="button">DeepSeek 上下文与输出</h:button>。以下模型说明仅适用于已识别的官方地址；自定义服务请核对其文档。</h:p>
       </h:details><h:div class="model-grid">
         <h:fieldset><h:legend>原文质检 · QC</h:legend>
-          <h:div class="form-row"><h:label for="qc-provider">服务商 / Key 来源</h:label><h:div class="picker"><h:div class="picker-line"><h:input id="qc-provider" aria-describedby="qc-provider-help" type="text" value="glm" placeholder="glm / deepseek / tongji / zcode" autocomplete="off" spellcheck="false"/><h:button id="qc-provider-toggle" type="button" aria-label="选择选项" aria-expanded="false">▾</h:button></h:div><h:div id="qc-provider-options" class="picker-options" role="listbox" hidden="hidden"/></h:div></h:div>
-          <h:div class="form-row" id="qc-plan-row" hidden="hidden"><h:label for="qc-plan">ZCode 订阅</h:label><h:div class="picker"><h:div class="picker-line"><h:input id="qc-plan" aria-describedby="qc-plan-help" type="text" value="coding" placeholder="coding" autocomplete="off" spellcheck="false" readonly="readonly"/><h:button id="qc-plan-toggle" type="button" aria-label="选择选项" aria-expanded="false">▾</h:button></h:div><h:div id="qc-plan-options" class="picker-options" role="listbox" hidden="hidden"/></h:div></h:div>
+          <h:div class="form-row"><h:label for="qc-provider">服务商 / Key 来源</h:label><h:div class="picker"><h:div class="picker-line"><h:input id="qc-provider" aria-describedby="qc-provider-help" type="text" value="glm" placeholder="glm / deepseek / tongji" autocomplete="off" spellcheck="false"/><h:button id="qc-provider-toggle" type="button" aria-label="选择选项" aria-expanded="false">▾</h:button></h:div><h:div id="qc-provider-options" class="picker-options" role="listbox" hidden="hidden"/></h:div></h:div>
           <h:div class="form-row"><h:label for="qc-model">模型</h:label><h:div class="picker"><h:div class="picker-line"><h:input id="qc-model" aria-describedby="qc-model-help" type="text" value="" placeholder="搜索候选或直接填写模型 ID" autocomplete="off" spellcheck="false"/><h:button id="qc-model-toggle" type="button" aria-label="选择选项" aria-expanded="false">▾</h:button></h:div><h:div id="qc-model-options" class="picker-options" role="listbox" hidden="hidden"/></h:div></h:div>
 
-          <h:p class="hint" id="qc-provider-help">决定使用本插件保存的哪份 Key：glm 为智谱 API Key，deepseek 为 DeepSeek API Key，tongji 为同济校内 API。zcode 是本机 ZCode 登录直连：不保存 Key、不适用 API 地址与附加参数；新版后台（beta.14 起）已停用该直连（插件不复制本机 ZCode 凭据，安装版 CLI 也没有经验证的无头按模型调用入口），选择后测试 / 列表 / 保存会明确禁用并说明原因，请改用 API Key 服务商；仅旧版后台（beta.13）仍按原单一 Coding 路由调用。</h:p>
-          <h:p class="hint" id="qc-plan-help">ZCode 登录的订阅字段：Coding Plan / Start Plan 仅用于读取和显示已保存的历史配置；本插件当前没有任何可调用的本机 CLI 订阅路由（不自建私有 OAuth，也不会改走其它订阅或计费服务商）。需要 GLM Coding Plan 时请改用 glm 服务商的 API Key 端点。</h:p>
+          <h:p class="hint" id="qc-provider-help">决定使用本插件保存的哪份 Key：glm 为智谱 API Key，deepseek 为 DeepSeek API Key，tongji 为同济校内 API。</h:p>
           <h:p class="hint" id="qc-model-help">请填接口接受的 API ID；候选展示名 / 版本名仅供识别，不作为请求 model。获取列表不改当前设置；选中已知候选或提交手填模型更改，会在本角色草稿填写推荐默认参数（thinking 开启、effort=high，无 high 时按文档档位回退；最高参数可另点按钮填写），需保存。未知能力请手填。候选不保证账户权限。</h:p>
           <h:p class="hint" id="qc-model-notice">获取后从同一输入框搜索候选，或直接手填模型 ID；不会自动更换当前模型。</h:p>
           <h:p class="hint" id="qc-endpoint-notice"/><h:div class="action-control"><h:button id="qc-maximum" type="button" aria-describedby="qc-maximum-notice">按该模型最高值填写</h:button><h:small id="qc-maximum-reason" class="disabled-reason" hidden="hidden"/></h:div><h:p class="hint" id="qc-maximum-notice"/>
           <h:details><h:summary>使用习惯预设（保存后生效）</h:summary>
-            <h:div class="form-row"><h:label for="qc-habit">内置预设（模板）</h:label><h:div class="picker"><h:div class="picker-line"><h:input id="qc-habit" type="text" value="内置预设 · GLM-5.2 · max（仿 ZCode 习惯）" readonly="readonly" aria-describedby="qc-habit-note"/><h:button id="qc-habit-toggle" type="button" aria-label="选择习惯预设" aria-expanded="false">▾</h:button></h:div><h:div id="qc-habit-options" class="picker-options" role="listbox" hidden="hidden"/></h:div></h:div>
+            <h:div class="form-row"><h:label for="qc-habit">内置预设（模板）</h:label><h:div class="picker"><h:div class="picker-line"><h:input id="qc-habit" type="text" value="内置预设 · GLM-5.2 · max" readonly="readonly" aria-describedby="qc-habit-note"/><h:button id="qc-habit-toggle" type="button" aria-label="选择习惯预设" aria-expanded="false">▾</h:button></h:div><h:div id="qc-habit-options" class="picker-options" role="listbox" hidden="hidden"/></h:div></h:div>
             <h:p id="qc-habit-note" class="hint"/><h:div class="action-control"><h:button id="qc-apply-habit" type="button">填入预设（保存后生效）</h:button><h:small id="qc-apply-habit-reason" class="disabled-reason" hidden="hidden"/></h:div>
           </h:details><h:p id="qc-provider-notice" class="hint"/><h:p id="qc-test-state" class="hint">尚未测试</h:p><h:details id="qc-advanced"><h:summary>高级参数</h:summary><h:div class="form-row"><h:label for="qc-effort">推理强度 · effort</h:label><h:div class="picker"><h:div class="picker-line"><h:input id="qc-effort" aria-describedby="qc-effort-help qc-effort-notice" type="text" value="high" placeholder="default = 不发送" autocomplete="off" spellcheck="false"/><h:button id="qc-effort-toggle" type="button" aria-label="选择选项" aria-expanded="false">▾</h:button></h:div><h:div id="qc-effort-options" class="picker-options" role="listbox" hidden="hidden"/></h:div></h:div>
           <h:div class="form-row"><h:label for="qc-thinking">思考模式 · thinking</h:label><h:div class="picker"><h:div class="picker-line"><h:input id="qc-thinking" aria-describedby="qc-thinking-help qc-thinking-notice" type="text" value="enabled" placeholder="default = 服务端默认" autocomplete="off" spellcheck="false"/><h:button id="qc-thinking-toggle" type="button" aria-label="选择选项" aria-expanded="false">▾</h:button></h:div><h:div id="qc-thinking-options" class="picker-options" role="listbox" hidden="hidden"/></h:div></h:div>
@@ -101,17 +140,15 @@
           </h:details><h:div class="actions"><h:div class="action-control"><h:button id="qc-models" type="button">获取模型列表</h:button><h:small id="qc-models-reason" class="disabled-reason" hidden="hidden"/></h:div><h:div class="action-control"><h:button id="qc-test" type="button">测试 QC 模型</h:button><h:small id="qc-test-reason" class="disabled-reason" hidden="hidden"/></h:div></h:div>
         </h:fieldset>
         <h:fieldset><h:legend>中文翻译 · ZH</h:legend>
-          <h:div class="form-row"><h:label for="zh-provider">服务商 / Key 来源</h:label><h:div class="picker"><h:div class="picker-line"><h:input id="zh-provider" aria-describedby="zh-provider-help" type="text" value="glm" placeholder="glm / deepseek / tongji / zcode" autocomplete="off" spellcheck="false"/><h:button id="zh-provider-toggle" type="button" aria-label="选择选项" aria-expanded="false">▾</h:button></h:div><h:div id="zh-provider-options" class="picker-options" role="listbox" hidden="hidden"/></h:div></h:div>
-          <h:div class="form-row" id="zh-plan-row" hidden="hidden"><h:label for="zh-plan">ZCode 订阅</h:label><h:div class="picker"><h:div class="picker-line"><h:input id="zh-plan" aria-describedby="zh-plan-help" type="text" value="coding" placeholder="coding" autocomplete="off" spellcheck="false" readonly="readonly"/><h:button id="zh-plan-toggle" type="button" aria-label="选择选项" aria-expanded="false">▾</h:button></h:div><h:div id="zh-plan-options" class="picker-options" role="listbox" hidden="hidden"/></h:div></h:div>
+          <h:div class="form-row"><h:label for="zh-provider">服务商 / Key 来源</h:label><h:div class="picker"><h:div class="picker-line"><h:input id="zh-provider" aria-describedby="zh-provider-help" type="text" value="glm" placeholder="glm / deepseek / tongji" autocomplete="off" spellcheck="false"/><h:button id="zh-provider-toggle" type="button" aria-label="选择选项" aria-expanded="false">▾</h:button></h:div><h:div id="zh-provider-options" class="picker-options" role="listbox" hidden="hidden"/></h:div></h:div>
           <h:div class="form-row"><h:label for="zh-model">模型</h:label><h:div class="picker"><h:div class="picker-line"><h:input id="zh-model" aria-describedby="zh-model-help" type="text" value="" placeholder="搜索候选或直接填写模型 ID" autocomplete="off" spellcheck="false"/><h:button id="zh-model-toggle" type="button" aria-label="选择选项" aria-expanded="false">▾</h:button></h:div><h:div id="zh-model-options" class="picker-options" role="listbox" hidden="hidden"/></h:div></h:div>
 
-          <h:p class="hint" id="zh-provider-help">决定使用本插件保存的哪份 Key：glm 为智谱 API Key，deepseek 为 DeepSeek API Key，tongji 为同济校内 API。zcode 是本机 ZCode 登录直连：不保存 Key、不适用 API 地址与附加参数；新版后台（beta.14 起）已停用该直连（插件不复制本机 ZCode 凭据，安装版 CLI 也没有经验证的无头按模型调用入口），选择后测试 / 列表 / 保存会明确禁用并说明原因，请改用 API Key 服务商；仅旧版后台（beta.13）仍按原单一 Coding 路由调用。</h:p>
-          <h:p class="hint" id="zh-plan-help">ZCode 登录的订阅字段：Coding Plan / Start Plan 仅用于读取和显示已保存的历史配置；本插件当前没有任何可调用的本机 CLI 订阅路由（不自建私有 OAuth，也不会改走其它订阅或计费服务商）。需要 GLM Coding Plan 时请改用 glm 服务商的 API Key 端点。</h:p>
+          <h:p class="hint" id="zh-provider-help">决定使用本插件保存的哪份 Key：glm 为智谱 API Key，deepseek 为 DeepSeek API Key，tongji 为同济校内 API。</h:p>
           <h:p class="hint" id="zh-model-help">请填接口接受的 API ID；候选展示名 / 版本名仅供识别，不作为请求 model。获取列表不改当前设置；选中已知候选或提交手填模型更改，会在本角色草稿填写推荐默认参数（thinking 开启、effort=high，无 high 时按文档档位回退；最高参数可另点按钮填写），需保存。未知能力请手填。候选不保证账户权限。</h:p>
           <h:p class="hint" id="zh-model-notice">获取后从同一输入框搜索候选，或直接手填模型 ID；不会自动更换当前模型。</h:p>
           <h:p class="hint" id="zh-endpoint-notice"/><h:div class="action-control"><h:button id="zh-maximum" type="button" aria-describedby="zh-maximum-notice">按该模型最高值填写</h:button><h:small id="zh-maximum-reason" class="disabled-reason" hidden="hidden"/></h:div><h:p class="hint" id="zh-maximum-notice"/>
           <h:details><h:summary>使用习惯预设（保存后生效）</h:summary>
-            <h:div class="form-row"><h:label for="zh-habit">内置预设（模板）</h:label><h:div class="picker"><h:div class="picker-line"><h:input id="zh-habit" type="text" value="内置预设 · GLM-5.2 · max（仿 ZCode 习惯）" readonly="readonly" aria-describedby="zh-habit-note"/><h:button id="zh-habit-toggle" type="button" aria-label="选择习惯预设" aria-expanded="false">▾</h:button></h:div><h:div id="zh-habit-options" class="picker-options" role="listbox" hidden="hidden"/></h:div></h:div>
+            <h:div class="form-row"><h:label for="zh-habit">内置预设（模板）</h:label><h:div class="picker"><h:div class="picker-line"><h:input id="zh-habit" type="text" value="内置预设 · GLM-5.2 · max" readonly="readonly" aria-describedby="zh-habit-note"/><h:button id="zh-habit-toggle" type="button" aria-label="选择习惯预设" aria-expanded="false">▾</h:button></h:div><h:div id="zh-habit-options" class="picker-options" role="listbox" hidden="hidden"/></h:div></h:div>
             <h:p id="zh-habit-note" class="hint"/><h:div class="action-control"><h:button id="zh-apply-habit" type="button">填入预设（保存后生效）</h:button><h:small id="zh-apply-habit-reason" class="disabled-reason" hidden="hidden"/></h:div>
           </h:details><h:p id="zh-provider-notice" class="hint"/><h:p id="zh-test-state" class="hint">尚未测试</h:p><h:details id="zh-advanced"><h:summary>高级参数</h:summary><h:div class="form-row"><h:label for="zh-effort">推理强度 · effort</h:label><h:div class="picker"><h:div class="picker-line"><h:input id="zh-effort" aria-describedby="zh-effort-help zh-effort-notice" type="text" value="high" placeholder="default = 不发送" autocomplete="off" spellcheck="false"/><h:button id="zh-effort-toggle" type="button" aria-label="选择选项" aria-expanded="false">▾</h:button></h:div><h:div id="zh-effort-options" class="picker-options" role="listbox" hidden="hidden"/></h:div></h:div>
           <h:div class="form-row"><h:label for="zh-thinking">思考模式 · thinking</h:label><h:div class="picker"><h:div class="picker-line"><h:input id="zh-thinking" aria-describedby="zh-thinking-help zh-thinking-notice" type="text" value="enabled" placeholder="default = 服务端默认" autocomplete="off" spellcheck="false"/><h:button id="zh-thinking-toggle" type="button" aria-label="选择选项" aria-expanded="false">▾</h:button></h:div><h:div id="zh-thinking-options" class="picker-options" role="listbox" hidden="hidden"/></h:div></h:div>
@@ -149,12 +186,21 @@
       <h:p class="hint">连接后读取已存 Key，默认以密码圆点显示；点击输入框内的小眼睛手动显示或隐藏。不另设按钮、倒计时或切换窗口隐藏逻辑。修改后点击保存；未修改的不重复保存，已有 Key 不能误存为空。</h:p>
       <h:p class="hint">圆点是显示遮罩，磁盘仍用本机加密存储。Key 仅留在本面板内存，不写偏好或日志；关闭面板清除。请勿在显示明文时截图或共享屏幕。模型测试可能产生 API 用量。</h:p>
       <h:pre id="model-result">模型列表与测试结果将在这里显示。</h:pre>
-      <h:h3>MinerU 解析服务</h:h3>
-      <h:label class="mineru-key-field">MinerU API Key / Token（当前生效值）<h:input id="mineru-key" type="password" autocomplete="off" spellcheck="false"/></h:label>
-      <h:p id="mineru-state">尚未核实 MinerU 密钥保存状态。</h:p>
-      <h:div class="actions"><h:div class="action-control"><h:button id="save-mineru" type="button">保存 / 更新 MinerU Key</h:button><h:small id="save-mineru-reason" class="disabled-reason" hidden="hidden"/></h:div><h:div class="action-control"><h:button id="reload-mineru" type="button">核实保存状态</h:button><h:small id="reload-mineru-reason" class="disabled-reason" hidden="hidden"/></h:div></h:div>
-      <h:p class="hint">独立保存，不要求填写 QC / ZH 模型；用于之后的解析，不重跑已有文献。保存不会调用 MinerU，也不验证有效期。任务或预演运行时不可更新密钥。</h:p>
-    </h:section>
+     </h:section>
     <h:footer>窗口关闭只停止界面轮询；后台处理继续。进程已启动不代表文献已完成 QC、翻译或验收。</h:footer>
   </h:main>
+  <h:div id="action-confirm" class="confirm-overlay" hidden="hidden">
+    <h:div id="action-confirm-dialog" class="confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="action-confirm-title" tabindex="-1">
+      <h:h2 id="action-confirm-title">确认处置</h:h2>
+      <h:div class="confirm-body">
+        <h:pre id="action-confirm-summary"/>
+        <h:details><h:summary>查看涉及文件</h:summary><h:pre id="action-confirm-files"/></h:details>
+        <h:label id="action-confirm-ack-row" hidden="hidden"><h:input id="action-confirm-ack" type="checkbox"/><h:span id="action-confirm-ack-text">我已了解将替换已有内容，并同意备份后替换（手工修改不会自动合并）。</h:span></h:label>
+      </h:div>
+      <h:div class="confirm-footer">
+        <h:p class="hint">回车不会启动执行；点击明确的执行按钮，或按 Esc 取消。</h:p>
+        <h:div class="actions"><h:button id="action-confirm-cancel" type="button">取消，保留原文件</h:button><h:button id="action-confirm-run" type="button" class="primary">确认执行</h:button></h:div>
+      </h:div>
+    </h:div>
+  </h:div>
 </window>

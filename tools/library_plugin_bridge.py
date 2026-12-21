@@ -1,4 +1,4 @@
-# Library Sync standalone export; LicensePending. See release/BUILD.md.
+# Library Sync standalone export; Original source MIT; bundled distribution AGPL. See release/DISTRIBUTION_LICENSE.md.
 from __future__ import annotations
 import argparse
 import concurrent.futures
@@ -7,6 +7,7 @@ import copy
 import datetime as dt
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import TCPServer
 import json
 import os
 from pathlib import Path
@@ -30,7 +31,7 @@ PREVIEW_TTL = 600
 CATALOG_TTL = 600.0
 CATALOG_QUEUE_LIMIT = 8
 CATALOG_CACHE_LIMIT = 8
-CAPABILITIES = ['keys-v1', 'mineru-v1', 'translation-policy-v1', 'credential-reveal-v1', 'model-choices-v1', 'model-profiles-v2', 'model-test-role-v1', 'pause-resume-v1', 'history-v1', 'item-selection-v1', 'source-refresh-v1', 'official-model-catalog-v1', 'catalog-cache-v1', 'tongji-api-v1', 'preview-rebind-v1', 'translation-repair-v1', 'report-retention-v1', 'zcode-plans-v1', 'pause-recovery-v1', 'resume-model-choice-v1', 'diagnosis-v1', 'remedy-v1', 'issues-ledger-v1', 'acronyms-v1']
+CAPABILITIES = ['qc-control-v1', 'keys-v1', 'page-reader-v1', 'translation-policy-v1', 'credential-reveal-v1', 'model-choices-v1', 'model-profiles-v2', 'model-test-role-v1', 'pause-resume-v1', 'history-v1', 'item-selection-v1', 'source-refresh-v1', 'official-model-catalog-v1', 'catalog-cache-v1', 'tongji-api-v1', 'preview-rebind-v1', 'translation-repair-v1', 'report-retention-v1', 'pause-recovery-v1', 'resume-model-choice-v1', 'diagnosis-v1', 'remedy-v1', 'issues-ledger-v1', 'acronyms-v1', 'backend-restart-v1', 'paper-recovery-v1', 'paper-review-v1', 'paper-assistant-v1', 'paper-pdf-evidence-v1']
 REVEAL_ERROR = '无法显示密钥；请检查已保存凭据并明确确认显示。'
 
 class RequestError(ValueError):
@@ -48,7 +49,7 @@ def safe_error(error):
     from zotero_local import LocalAPIError
     if isinstance(error, (RequestError, LocalAPIError, progress.ProgressError)):
         return str(error)[:1000]
-    if type(error).__module__ in ('model_api', 'mineru_credentials'):
+    if type(error).__module__ == 'model_api':
         return str(error)[:1000]
     if isinstance(error, RuntimeError):
         return str(error)[:1000]
@@ -58,16 +59,19 @@ def preview_text(plan):
     deferred = plan.get('deferred', [])
     blocked = [item for item in plan['items'] if item.get('blocked')]
     ready = len(plan['items']) - len(blocked)
-    lines = [f"发现 {len(plan['items']) + len(deferred)} 篇：可执行 {ready} 篇、暂缓 {len(deferred) + len(blocked)} 篇；这里只预览，尚未写入 Zotero 或启动同步。"]
+    lines = [f'发现 {len(plan['items']) + len(deferred)} 篇：可执行 {ready} 篇、暂缓 {len(deferred) + len(blocked)} 篇；这里只预览，尚未写入 Zotero 或启动同步。']
     for role, label in (('qc', '质检'), ('zh', '翻译')):
         if role == 'zh' and (not plan.get('translate', True)):
             lines.append('翻译：本次关闭；保留已有译文，不改变 Zotero 标签。')
             continue
+        if role not in (plan.get('model_config') or {}):
+            lines.append('仅检查文献及附件，启动任务前需保存可用的模型配置。')
+            break
         p = plan['model_config'][role]
-        plan_label = f"，订阅={p['plan']}" if p.get('provider') == 'zcode' and p.get('plan') else ''
-        lines.append(f"{label}：{p['provider']} / {p['model']}，推理强度={p['reasoning_effort']}{plan_label}，Thinking={p.get('thinking', 'default')}，输出上限={p.get('max_tokens', '默认')}，单次超时={p.get('timeout', '默认')} 秒")
+        plan_label = f'，订阅={p['plan']}' if p.get('provider') == 'zcode' and p.get('plan') else ''
+        lines.append(f'{label}：{p['provider']} / {p['model']}，推理强度={p['reasoning_effort']}{plan_label}，Thinking={p.get('thinking', 'default')}，输出上限={p.get('max_tokens', '默认')}，单次超时={p.get('timeout', '默认')} 秒')
     for item in plan['items']:
-        lines += ['', f"{item['key']}  {item.get('citekey', '')}", str(item.get('title', '')), '元数据：' + json.dumps(item.get('metadata', {}), ensure_ascii=False)]
+        lines += ['', f'{item['key']}  {item.get('citekey', '')}', str(item.get('title', '')), '元数据：' + json.dumps(item.get('metadata', {}), ensure_ascii=False)]
         if item.get('refresh_source'):
             lines.append('全文更新：' + item.get('note', '重新检测正本及旧来源'))
         elif item.get('source_continue_preview'):
@@ -75,7 +79,7 @@ def preview_text(plan):
         if item.get('pdf_check'):
             checked = item['pdf_check']
             expected = checked.get('metrics', {}).get('pages_metadata', {}).get('expected_count')
-            lines.append(f"PDF 检查：实际 {checked.get('page_count', '未知')} 页" + (f'；条目页码范围对应 {expected} 页' if expected else '；条目没有可比较的页码范围') + ('；疑似缺页，请核对全文' if checked.get('likely_incomplete') else '；未发现明确缺页证据（不保证完整）'))
+            lines.append(f'PDF 检查：实际 {checked.get('page_count', '未知')} 页' + (f'；条目页码范围对应 {expected} 页' if expected else '；条目没有可比较的页码范围') + ('；疑似缺页，请核对全文' if checked.get('likely_incomplete') else '；未发现明确缺页证据（不保证完整）'))
         for action in item.get('actions', []):
             lines.append('附件动作：' + json.dumps(action, ensure_ascii=False))
         lines.extend(('阻碍：' + str(x) for x in item.get('blocked', [])))
@@ -83,9 +87,11 @@ def preview_text(plan):
         if item.get('require_translation') is False:
             lines.append('本篇：只要求原文与质检，不新增译文（本次设置、中文或已有控制规则）。')
     for item in deferred:
-        lines.append(f"保留待办 {item['key']}：{item.get('title', '')[:80]}；" + '; '.join(item.get('blocked', [])))
+        lines.append(f'保留待办 {item['key']}：{item.get('title', '')[:80]}；' + '; '.join(item.get('blocked', [])))
     translation = '翻译（中文自动跳过） → ' if plan.get('translate', True) else '跳过翻译 → '
-    lines += ['', '确认后：正本命名与批注副本 → MinerU → 质检 → ' + translation + '校验 → 索引 → 选择性 Git；结果在插件任务页与报告显示，不发送桌面通知。', 'PDF 将交给 MinerU；待处理文本将发送到上面所选 API 服务商。关闭面板不影响后台，请保持 Zotero 运行。']
+    mode = plan.get('pdf_mode', 'local')
+    disclosure = {'local': '本机提取文字，页面图片不上传。', 'hybrid': '仅疑难页以整页图片发送到所选质检模型，可能产生费用。', 'vision': '所有待解析页面以整页图片发送到所选质检模型，可能产生费用。'}[mode]
+    lines += ['', '确认后执行正本与批注副本整理 → 逐页解析 → 质检 → ' + translation + '校验 → 索引 → 选择性 Git。', disclosure + '待处理文本会发送给所选 API 服务商。关闭面板不影响后台，请保持 Zotero 运行。']
     return '\n'.join(lines)
 
 def artifact_summary(item):
@@ -118,7 +124,7 @@ def public_items(plan):
     return items
 
 def preview_response(plan):
-    return {'preview_id': plan['id'], 'text': preview_text(plan), 'items': public_items(plan), 'deferred': copy.deepcopy(plan.get('deferred', [])), 'model_config': copy.deepcopy(plan.get('model_config'))}
+    return {**({'pdf_mode': plan['pdf_mode']} if plan.get('pdf_mode') else {}), 'preview_id': plan['id'], 'text': preview_text(plan), 'items': public_items(plan), 'scan_next': plan.get('scan_next', 0), 'deferred': copy.deepcopy(plan.get('deferred', [])), 'model_config': copy.deepcopy(plan.get('model_config'))}
 
 def launch_plan(plan):
     with workflow.launch_lock():
@@ -147,13 +153,19 @@ class Service:
         self.lock = threading.RLock()
         self.operations = {}
         self.operation_kinds = {}
+        self.review_ops = {}
         self.catalog_merge = {}
         self.catalog_cache = {}
         self.catalog_generation = 0
         self.previews = {}
+        self.started_previews = {}
         self.rebound = {}
         self.remedy_previews = {}
         self.last_access = time.monotonic()
+        from library_backend import Identity
+        self.identity = Identity(Path(__file__).resolve().parents[1])
+        self.stopping = False
+        self.requests = 0
 
     def _prune(self):
         if len(self.operations) < 64:
@@ -163,6 +175,7 @@ class Service:
                 continue
             del self.operations[oid]
             self.operation_kinds.pop(oid, None)
+            self.review_ops = {k: v for k, v in self.review_ops.items() if v != oid}
             self.catalog_merge = {key: value for key, value in self.catalog_merge.items() if value[0] != oid}
             if len(self.operations) < 64:
                 break
@@ -188,7 +201,7 @@ class Service:
                 if merge_key is not None:
                     self.catalog_merge[merge_key] = (oid, bool(refresh))
                 return {'operation': oid}
-            if any((not f.done() for oid, f in self.operations.items() if self.operation_kinds.get(oid) != 'catalog')):
+            if any((not f.done() for oid, f in self.operations.items() if self.operation_kinds.get(oid) == 'exclusive')):
                 raise RequestError('已有预检或连接测试进行中，请等待其结果')
             oid = str(uuid.uuid4())
             self.operations[oid] = self.pool.submit(fn)
@@ -229,31 +242,41 @@ class Service:
         if future is None:
             raise RequestError('操作不存在或已过期，请重新预览')
         if not future.done():
-            return {'status': 'running'}
+            import library_qc
+            single = library_qc.single_status()
+            return {'status': 'running', **({'single_qc': single} if single else {})}
         try:
             return {'status': 'completed', 'result': future.result()}
         except Exception as error:
             return {'status': 'failed', 'error': safe_error(error)}
 
     def status(self, selected_run=None):
+        import library_qc
         owner = workflow.active_controller()
         latest = progress._read_json(workflow.RUNS / 'latest.json')
         run_id = selected_run or (owner['id'] if owner else (latest or {}).get('id'))
         if run_id is None:
-            return {'active': False, 'view': None, 'text': '尚无同步任务。打开面板不会启动同步。', 'capabilities': CAPABILITIES}
+            return {'active': False, 'view': None, 'text': '尚无同步任务。打开面板不会启动同步。', 'single_qc': library_qc.single_status(), 'capabilities': CAPABILITIES, 'backend': self.identity.public()}
         view = progress.snapshot(workflow.RUNS, run_id, workflow.LIBRARY)
         submitted = workflow.RUNS / run_id / 'resume_dispatch.json'
         if submitted.is_file():
             dispatch = progress._read_json(submitted)
             view.update(can_resume=False, can_resume_finalize=False, resumed_as=dispatch.get('run_id'))
-        return {'active': bool(owner), 'view': view, 'text': progress.render(view), 'capabilities': CAPABILITIES, 'historical': bool(selected_run and (not owner or owner['id'] != selected_run))}
+        return {'active': bool(owner), 'view': view, 'text': progress.render(view), 'single_qc': library_qc.single_status(), 'capabilities': CAPABILITIES, 'backend': self.identity.public(), 'historical': bool(selected_run and (not owner or owner['id'] != selected_run))}
 
     def history(self):
         runs = []
         paths = sorted(workflow.RUNS.glob('*/state.json'), reverse=True)
         for path in paths[:40]:
             try:
-                runs.append(self.status(path.parent.name)['view'])
+                state = progress._read_json(path)
+                if not isinstance(state, dict) or state.get('id') != path.parent.name:
+                    raise OSError('invalid run')
+                if state.get('monitor_done') and state.get('finished'):
+                    status = state.get('status', 'attention')
+                    runs.append({**{k: state.get(k) for k in ('id', 'started', 'finished', 'phase', 'status')}, 'status_text': '原批次' + progress.LABELS.get(status, '需要处理') + '（点开核对现状）', 'can_pause': False, 'can_resume': False, 'can_resume_finalize': False})
+                else:
+                    runs.append(self.status(path.parent.name)['view'])
             except (progress.ProgressError, OSError):
                 runs.append({'id': path.parent.name, 'status': 'attention', 'status_text': '历史记录暂不可读', 'can_pause': False, 'can_resume': False, 'can_resume_finalize': False})
         return {'runs': runs, 'capabilities': CAPABILITIES}
@@ -261,7 +284,7 @@ class Service:
     def make_preview(self, payload):
         from model_api import load_config, validate_config, assert_callable_routes
         from zotero_local import Client
-        object_fields(payload, {'keys', 'workers', 'chunk_parallel', 'limit', 'translate', 'refresh_source', 'primary_keys'})
+        object_fields(payload, {'keys', 'workers', 'chunk_parallel', 'limit', 'translate', 'refresh_source', 'primary_keys', 'scan_offset', 'pdf_mode'})
         translate = payload.get('translate', True)
         if type(translate) is not bool:
             raise RequestError('翻译选项必须为布尔值')
@@ -277,20 +300,20 @@ class Service:
             raise RequestError('并行数或条目数无效')
         if workflow.active_controller():
             raise RequestError('已有同步任务；请在进度页查看，不重复启动')
-        configured = load_config()
-        if configured is None:
-            raise RequestError('请先在设置页保存 GLM / DeepSeek / 同济校内 API 配置与密钥')
-        config = validate_config(configured)
-        assert_callable_routes(config, ('qc', 'zh') if translate else ('qc',))
+        offset = payload.get('scan_offset', 0)
+        if type(offset) is not int or offset < 0 or (keys and offset):
+            raise RequestError('自动发现的页码无效')
         workflow.assert_idle()
-        args = types.SimpleNamespace(keys=','.join(dict.fromkeys(keys)), since='', collection='', limit=limit, workers=workers, chunk_parallel=parallel, no_commit=False, swap=False, no_translate=not translate, refresh_source=refresh, primary_keys=primary_keys)
+        args = types.SimpleNamespace(keys=','.join(dict.fromkeys(keys)), since='', collection='', limit=limit, workers=workers, chunk_parallel=parallel, no_commit=False, swap=False, no_translate=not translate, refresh_source=refresh, primary_keys=primary_keys, inspect_only=True, scan_offset=offset)
+        mode = payload.get('pdf_mode', 'local')
+        if mode not in ('local', 'hybrid', 'vision'):
+            raise RequestError('无效的 PDF 解析方式')
         plan = workflow.make_plan(Client(apply=False), args)
-        roles = ('qc', 'zh') if any((p.get('require_translation', True) for p in plan['items'])) else ('qc',)
-        validate_config(config, require_credentials=True, required_roles=roles)
-        if plan.get('model_config') != config:
-            raise RequestError('模型配置在预检时变化，请重新预览')
+        if mode != 'local':
+            plan['pdf_mode'] = mode
         with self.lock:
             self.previews = {key: value for key, value in self.previews.items() if time.monotonic() - value[0] < PREVIEW_TTL}
+            self.started_previews = {k: v for k, v in self.started_previews.items() if k in self.previews}
             self.rebound = {old: new for old, new in self.rebound.items() if new in self.previews}
             self.previews[plan['id']] = (time.monotonic(), copy.deepcopy(plan))
         return preview_response(plan)
@@ -340,6 +363,7 @@ class Service:
             if current != run_id:
                 self.rebound[run_id] = new_id
             self.rebound[current] = new_id
+            self.started_previews = {k: v for k, v in self.started_previews.items() if k in self.previews}
             self.rebound = {old: new for old, new in self.rebound.items() if new in self.previews}
             result = preview_response(rebound)
             result['rebound'] = True
@@ -369,7 +393,7 @@ class Service:
                         raise RequestError('逐篇选择内容无效或条目重复')
                     by_key[selection['key']] = selection
                 omitted = [p for p in plan['items'] if not by_key[p['key']]['include']]
-                plan['deferred'] = plan.get('deferred', []) + [{'key': p['key'], 'citekey': p.get('citekey', ''), 'blocked': ['本次未勾选，保留待办']} for p in omitted]
+                plan['deferred'] = plan.get('deferred', []) + [{'key': p['key'], 'citekey': p.get('citekey', ''), 'discovery_status': 'backlog', 'blocked': ['本次未勾选，保留待办']} for p in omitted]
                 plan['items'] = [p for p in plan['items'] if by_key[p['key']]['include']]
                 plan['item_translation'] = {p['key']: by_key[p['key']]['translate'] for p in plan['items']}
                 for paper in plan['items']:
@@ -378,9 +402,18 @@ class Service:
                 raise RequestError('预检没有可执行条目或存在阻碍，未启动')
             roles = ('qc', 'zh') if any((p.get('require_translation', True) for p in plan['items'])) else ('qc',)
             config = validate_config(load_config(), require_credentials=True, required_roles=roles)
-            if config != plan['model_config']:
+            if config != plan.get('model_config'):
                 raise RequestError('模型配置已变化，请重新预览后确认')
-            return launch_plan(plan)
+            from model_api import assert_callable_routes
+            assert_callable_routes(config, roles)
+            if run_id in self.started_previews:
+                if selections != self.started_previews[run_id]:
+                    raise RequestError('本次预演已提交，选择变化后请重新预演')
+                return {'run_id': run_id, 'started': False, 'already_submitted': True}
+            started = launch_plan(plan)
+            if started.get('started') or started.get('already_submitted'):
+                self.started_previews[run_id] = copy.deepcopy(selections)
+            return started
 
     def save_acronym(self, payload):
         import csv as csv_module
@@ -429,8 +462,65 @@ class Service:
             overridden = base.get(key)
             return {'title': title, 'proposed': proposed, 'changed': True, 'overrides_base': bool(overridden), 'message': ('已保存（覆盖基础表中的 ' + overridden + '）' if overridden else '已保存') + '；重新预演后生效。新映射仍会经过键/附件授权核验，不会绕过。'}
 
+    def paper_review(self, payload):
+        import library_paper_review as review
+        from zotero_local import Client
+        object_fields(payload, {'run_id', 'key', 'kind', 'revision', 'start', 'count', 'instruction', 'role', 'from_live', 'sha256', 'require_pdf', 'continue_draft'})
+        run = progress._run_id(payload.get('run_id'))
+        key = payload.get('key')
+        if not isinstance(key, str) or not re.fullmatch('[A-Z0-9]{8}', key):
+            raise RequestError('条目 key 无效')
+        revision, start, count = (payload.get('revision'), payload.get('start', 0), payload.get('count', 16))
+        if revision is not None and (type(revision) is not int or revision < 0) or type(start) is not int or start < 0 or (type(count) is not int) or (not 1 <= count <= 120):
+            raise RequestError('轮次或行范围无效（每次 1–120 行）')
+        if payload.get('kind') == 'view':
+            with self.lock:
+                oid = self.review_ops.get((run, key))
+                operation = self.get_operation(oid) if oid else None
+            result = review.view(workflow.RUNS, run, key, revision, start, count)
+            if operation:
+                result.update(operation=oid, operation_status=operation['status'], error=operation.get('error', ''))
+            return result
+        instruction, role = (payload.get('instruction'), payload.get('role'))
+        from_live, shown = (payload.get('from_live', False), payload.get('sha256'))
+        kind = payload.get('kind')
+        if any((type(payload.get(flag, False)) is not bool for flag in ('require_pdf', 'continue_draft'))):
+            raise RequestError('单篇核验选项无效')
+        if kind not in ('turn', 'task', 'discuss') or revision is None or (not isinstance(instruction, str)) or (not instruction.strip()) or (len(instruction) > 6000) or (role not in ('zh', 'qc')) or (type(from_live) is not bool) or (not isinstance(shown, str)) or (not re.fullmatch('[a-f0-9]{64}', shown)):
+            raise RequestError('请填写本轮提示词并选择已保存的模型')
+        with self.lock:
+            self._prune()
+            if any((not f.done() for oid, f in self.operations.items() if self.operation_kinds.get(oid) == 'review')):
+                raise RequestError('已有单篇交互审阅正在生成，请等待该轮完成')
+            oid = str(uuid.uuid4())
+            self.operations[oid] = self.pool.submit(review.generate, workflow.RUNS, run, key, revision, shown, start, count, instruction.strip(), role, from_live, kind if kind != 'turn' else None, Client(apply=False) if kind == 'task' else None, payload.get('require_pdf', False), payload.get('continue_draft', False))
+            self.operation_kinds[oid] = 'review'
+            self.review_ops[run, key] = oid
+            return {'operation': oid}
+
     def dispatch(self, method, path, payload):
-        from model_api import public_config, save_config, save_keys, model_choices, test_connection, profile_defaults, validate_profile, zcode_plan_summary
+        with self.lock:
+            if self.stopping:
+                raise RequestError('后台正在退出，请稍后重新连接')
+            self.requests += int(method != 'GET')
+        try:
+            if method == 'POST' and path == '/v1/service/stop':
+                object_fields(payload, {'confirm'})
+                if payload.get('confirm') is not True:
+                    raise RequestError('重启后台需要明确操作')
+                with self.lock:
+                    if self.requests != 1 or workflow.active_controller() or any((not f.done() for f in self.operations.values())):
+                        raise RequestError('任务或后台操作尚未结束，未重启')
+                    workflow.assert_idle()
+                    self.stopping = True
+                    return {'stopping': True}
+            return self._dispatch(method, path, payload)
+        finally:
+            with self.lock:
+                self.requests -= int(method != 'GET')
+
+    def _dispatch(self, method, path, payload):
+        from model_api import public_config, save_config, save_keys, model_choices, test_connection, profile_defaults, validate_profile
         self.last_access = time.monotonic()
         if method == 'GET' and path == '/v1/status':
             return self.status()
@@ -439,6 +529,8 @@ class Service:
             return self.status(run_id)
         if method == 'GET' and path == '/v1/history':
             return self.history()
+        if method == 'POST' and path == '/v1/paper-review':
+            return self.paper_review(payload)
         if method == 'GET' and path.startswith('/v1/diagnosis/'):
             from library_remedy import diagnose
             parts = path.removeprefix('/v1/diagnosis/').split('/')
@@ -514,13 +606,18 @@ class Service:
             return self.submit(run_remedy)
         if method == 'POST' and path in ('/v1/pause', '/v1/resume'):
             from library_control import request_pause, launch_resume
-            fields = {'run_id', 'confirm'} | ({'finalize_only', 'use_saved_model'} if path == '/v1/resume' else set())
+            fields = {'run_id', 'confirm'} | ({'finalize_only', 'use_saved_model'} if path == '/v1/resume' else {'stop', 'single'})
             object_fields(payload, fields)
             run_id = progress._run_id(payload.get('run_id'))
             if payload.get('confirm') is not True:
                 raise RequestError('暂停/继续需要明确点击确认')
             if path == '/v1/pause':
-                return request_pause(run_id)
+                if any((type(payload.get(k, False)) is not bool for k in ('stop', 'single'))):
+                    raise RequestError('任务控制参数无效')
+                if payload.get('single'):
+                    from library_qc import pause_single
+                    return pause_single(run_id, payload.get('stop', False))
+                return request_pause(run_id, stop=True) if payload.get('stop') else request_pause(run_id)
             finalize_only = payload.get('finalize_only', False)
             if type(finalize_only) is not bool:
                 raise RequestError('仅收尾选项必须为布尔值')
@@ -566,10 +663,7 @@ class Service:
         if method == 'POST' and path == '/v1/acronyms':
             return self.save_acronym(payload)
         if method == 'GET' and path == '/v1/config':
-            return {**public_config(), 'profileDefaults': profile_defaults(), 'zcodePlans': zcode_plan_summary()}
-        if method == 'GET' and path == '/v1/mineru':
-            from mineru_credentials import public_status
-            return public_status()
+            return {**public_config(), 'profileDefaults': profile_defaults()}
         if method == 'GET' and path.startswith('/v1/operations/'):
             return self.get_operation(path.removeprefix('/v1/operations/'))
         if method == 'POST' and path == '/v1/credentials/reveal':
@@ -577,7 +671,7 @@ class Service:
             if set(payload) != {'provider', 'confirm'} or payload.get('confirm') is not True:
                 raise RequestError('显示密钥需要明确确认')
             provider = payload['provider']
-            if type(provider) is not str or provider not in ('glm', 'deepseek', 'tongji', 'mineru'):
+            if type(provider) is not str or provider not in ('glm', 'deepseek', 'tongji'):
                 raise RequestError('不支持的密钥服务商')
             try:
                 from model_api import reveal_credential
@@ -603,19 +697,15 @@ class Service:
                 if keys:
                     self.catalog_generation += 1
             return public_config()
-        if method == 'POST' and path in ('/v1/keys', '/v1/mineru'):
-            object_fields(payload, {'keys'} if path == '/v1/keys' else {'key'})
+        if method == 'POST' and path == '/v1/keys':
+            object_fields(payload, {'keys'})
             with self.lock, workflow.launch_lock():
                 if workflow.active_controller() or any((not f.done() for f in self.operations.values())):
                     raise RequestError('任务或预检运行中不能更新密钥；结束后再保存')
                 workflow.assert_idle()
-                if path == '/v1/keys':
-                    save_keys(payload.get('keys'))
-                    self.catalog_generation += 1
-                    return public_config()
-                from mineru_credentials import save_token, public_status
-                save_token(payload.get('key', ''))
-                return public_status()
+                save_keys(payload.get('keys'))
+                self.catalog_generation += 1
+                return public_config()
         if method == 'POST' and path == '/v1/preview':
             return self.submit(lambda: self.make_preview(payload))
         if method == 'POST' and path == '/v1/preview/rebind':
@@ -718,6 +808,17 @@ class Handler(BaseHTTPRequestHandler):
 
 def write_private_manifest(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform == 'darwin':
+        if path.parent.is_symlink() or path.parent.stat().st_uid != os.getuid():
+            raise RuntimeError('桥接凭据目录的所有权无效')
+        os.chmod(path.parent, 448)
+        acl = subprocess.run(['/bin/chmod', '-N', str(path.parent)], capture_output=True, timeout=5)
+        if acl.returncode:
+            raise RuntimeError('不能保护桥接凭据目录的 macOS 访问权限')
+        from zotero_local import _atomic_bytes
+        _atomic_bytes(path, json.dumps(value).encode('utf-8'))
+        os.chmod(path, 384)
+        return
     identity = subprocess.run(['whoami.exe', '/user', '/fo', 'csv', '/nh'], capture_output=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
     sids = re.findall(b'S-1-5(?:-\\d+)+', identity.stdout)
     if identity.returncode or len(sids) != 1:
@@ -736,9 +837,16 @@ def write_private_manifest(path, value):
         if os.path.exists(temporary):
             os.unlink(temporary)
 
+class LoopbackHTTPServer(ThreadingHTTPServer):
+
+    def server_bind(self):
+        TCPServer.server_bind(self)
+        self.server_name = '127.0.0.1'
+        self.server_port = self.server_address[1]
+
 def serve():
-    if os.name != 'nt':
-        raise RuntimeError('此版本仅支持 Windows')
+    if os.name != 'nt' and sys.platform != 'darwin':
+        raise RuntimeError('此版本支持 Windows 和 macOS')
     lock = FileLock(workflow.RUNS / 'plugin_bridge.lock')
     try:
         lock.acquire(timeout=0)
@@ -748,12 +856,12 @@ def serve():
         service = Service()
         from report_retention import expire_reports
         next_cleanup = 0.0
-        with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        with LoopbackHTTPServer(('127.0.0.1', 0), Handler) as server:
             server.daemon_threads = True
             server.service, server.token = (service, secrets.token_urlsafe(32))
             server.timeout = 1
             write_private_manifest(MANIFEST, {'schema': 1, 'host': '127.0.0.1', 'port': server.server_port, 'token': server.token, 'pid': os.getpid()})
-            while time.monotonic() - service.last_access < 1800 or any((not f.done() for f in list(service.operations.values()))):
+            while not service.stopping and (time.monotonic() - service.last_access < 1800 or any((not f.done() for f in list(service.operations.values())))):
                 server.handle_request()
                 if time.monotonic() >= next_cleanup:
                     expire_reports(workflow.REPORTS, workflow.RUNS, apply=True)
@@ -767,11 +875,15 @@ def serve():
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--serve', action='store_true')
+    ap.add_argument('--restart-idle', type=int, metavar='EXPECTED_PID')
     modes = ap.add_mutually_exclusive_group()
     modes.add_argument('--apply', action='store_true')
     modes.add_argument('--dry-run', action='store_true')
     ap.add_argument('--limit', type=int, default=0, help='reserved; never triggers a paper sync')
     args = ap.parse_args(argv)
+    if args.restart_idle and args.apply:
+        from library_backend import restart_idle
+        return restart_idle(args.restart_idle)
     if args.serve and args.apply:
         return serve()
     print('dry-run: 本机桥接尚未启动；--serve --apply 仅启动面板桥接，不同步论文。')

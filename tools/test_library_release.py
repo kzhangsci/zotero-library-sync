@@ -93,7 +93,7 @@ class ExportTests(unittest.TestCase):
 
     def test_import_closure_and_compile(self):
         exported = {Path(x).stem for x in self.sources if x.startswith("tools/") and x.endswith(".py")}
-        external = {"fitz", "requests", "urllib3", "yaml"}
+        external = {"fitz", "requests", "urllib3", "yaml", "psutil"}  # psutil is pinned in the macOS lock.
         for module in export_rules.RUNTIME_MODULES:
             value = self.sources[f"tools/{module}.py"]
             compile(value, module + ".py", "exec")
@@ -199,7 +199,7 @@ class ExportTests(unittest.TestCase):
             for sensitive in (".secrets/", "reports/_cache/", "mineru_out/", "output/"):
                 self.assertIn(sensitive, (root / "fresh/data/.gitignore").read_text())
             self.assertFalse((root / "fresh/data/.secrets").exists())
-            for entry in ("library_sync.py", "sync.py", "library_plugin_bridge.py", "zotero_local.py", "library_qa.py", "mineru_client.py"):
+            for entry in ("library_sync.py", "sync.py", "library_plugin_bridge.py", "zotero_local.py", "library_qa.py", "library_pdf.py"):
                 help_result = subprocess.run([str(app / "runtime/python.exe"), "-B", "-X", "utf8",
                     str(app / "tools" / entry), "--help"], cwd=root, env=env,
                     capture_output=True, text=True, encoding="utf-8", timeout=20)

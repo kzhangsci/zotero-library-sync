@@ -48,6 +48,18 @@ async function clickOption(u, id, label) {
   return option;
 }
 
+test("opening a panel starts a missing backend once and only connects on reopen", async t => {
+  const f = fixture(); const manifest = f.manifest;
+  f.manifest = null; f.online = false;
+  f.onLaunch = () => { f.manifest = manifest; f.online = true; };
+  const one = ui(f); await one.controller.init();
+  assert.equal(one.controller.connected, true); one.controller.close();
+  f.client = one.host.createClient();
+  const two = ui(f); t.after(() => two.controller.close()); await two.controller.init();
+  assert.equal(two.controller.connected, true); assert.equal(f.launches.length, 1);
+  for (const route of ["/v1/preview", "/v1/start", "/v1/remedy", "/v1/test"]) assert.equal(f.posts(route).length, 0);
+});
+
 test("disconnected UI says credentials unknown and model shortcut never launches", async () => {
   const f = fixture(); f.online = false;
   const u = ui(f); await u.controller.init();
@@ -57,7 +69,7 @@ test("disconnected UI says credentials unknown and model shortcut never launches
   await u.el("jump-models").emit("click");
   assert.equal(u.el("models-title").scrollOptions.block, "start");
   assert.equal(u.el("models-title").focusOptions.preventScroll, true);
-  assert.equal(f.requests.length, count); assert.equal(f.launches.length, 0);
+  assert.equal(f.requests.length, count); assert.equal(f.launches.length, 1);
   u.controller.close();
 });
 test("connecting preserves unsaved model and key inputs but never auto-saves", async () => {
@@ -72,7 +84,7 @@ test("connecting preserves unsaved model and key inputs but never auto-saves", a
   assert.equal(u.el("glm-key").value, "synthetic-unsaved-only");
   assert.equal(u.controller.configDirty, true); assert.equal(u.el("save-config").disabled, false);
   assert.match(u.el("credentials").textContent, /GLM：未保存/);
-  assert.equal(f.posts("/v1/config").length, 0); assert.equal(f.launches.length, 0);
+  assert.equal(f.posts("/v1/config").length, 0); assert.equal(f.launches.length, 1);
   u.controller.close();
 });
 
@@ -81,7 +93,7 @@ test("initial UI only reads; 3-second poll and no config still show status", asy
   const u = ui(f); await u.controller.init();
   assert.ok(f.requests.every(x => x.method === "GET" ||
     x.method === "POST" && new URL(x.url).pathname === "/v1/credentials/reveal"));
-  assert.deepEqual(f.posts("/v1/credentials/reveal").map(r => JSON.parse(r.body)), [{ provider: "mineru", confirm: true }]);
+  assert.deepEqual(f.posts("/v1/credentials/reveal").map(r => JSON.parse(r.body)), []);
   assert.equal(f.launches.length, 0);
   assert.equal([...u.intervals.values()][0].ms, 3000);
   assert.equal(u.el("status-text").textContent, f.state.text); assert.equal(u.el("save-config").disabled, false);
@@ -222,28 +234,25 @@ test("failed keys-only save retains the draft for an explicit retry without savi
   assert.equal(u.f.posts("/v1/config").length, 0); assert.equal(u.f.posts("/v1/start").length, 0);
   u.controller.close();
 });
-test("MinerU updates independently, retains input after success or failure and skips unchanged keys", async () => {
-  const u = ui(); await u.controller.init();
-  u.el("qc-model").value = ""; u.el("zh-model").value = "";
-  u.el("mineru-key").value = "invalid inner whitespace";
-  await u.controller.saveMineru(); assert.equal(u.f.posts("/v1/mineru").length, 0);
-  assert.equal(u.el("mineru-key").value, "invalid inner whitespace");
-  u.el("mineru-key").value = "synthetic-mineru-only"; await u.controller.saveMineru();
-  assert.equal(u.el("mineru-key").value, "synthetic-mineru-only"); assert.match(u.el("mineru-state").textContent, /加密保存/);
-  assert.match(u.el("mineru-state").textContent, /未验证有效期/);
-  await u.controller.saveMineru(); assert.equal(u.f.posts("/v1/mineru").length, 1);
-  u.f.override = r => { if (new URL(r.url).pathname === "/v1/mineru") throw new Error("uncertain"); };
-  u.el("mineru-key").value = "synthetic-mineru-again"; await u.controller.saveMineru();
-  assert.equal(u.el("mineru-key").value, "synthetic-mineru-again"); assert.match(u.el("mineru-state").textContent, /未获确认/);
-  assert.equal(u.el("mineru-key").type, "password");
-  assert.equal(u.f.posts("/v1/mineru").length, 2); assert.equal(u.f.posts("/v1/start").length, 0); u.controller.close();
+test("PDF mode is frozen by preview, stale previews are invalidated and missing PDF is distinct", async () => {
+  const u = ui(fixture()); await u.controller.init();
+  assert.equal(u.controller.discoveryLabel({blocked:["no PDF"]}), "缺全文");
+  assert.equal(u.controller.discoveryLabel({blocked:["TransportError no PDF"]}), "需处理");
+  u.el("pdf-hybrid").checked = true;
+  await u.el("pdf-hybrid").emit("change");
+  await u.el("discover").emit("click");
+  assert.equal(JSON.parse(u.f.posts("/v1/preview")[0].body).pdf_mode, "hybrid");
+  u.el("pdf-hybrid").checked = false;
+  await u.el("pdf-hybrid").emit("change");
+  assert.equal(u.controller.preview, null);
+  u.controller.close();
 });
+
 test("clearing an existing key is explicitly rejected for each provider without any write", async () => {
-  for (const provider of ["glm", "deepseek", "mineru"]) {
+  for (const provider of ["glm", "deepseek"]) {
     const u = ui(); await u.controller.init();
     u.el(provider + "-key").value = "   "; await u.el(provider + "-key").emit("input");
-    if (provider === "mineru") await u.controller.saveMineru();
-    else {
+    {
       await u.controller.saveConfig(true);
       assert.match(u.el("message").textContent, /已有 Key，不能保存为空/);
       await u.controller.saveConfig();
@@ -271,11 +280,11 @@ test("translation defaults on, turning off invalidates preview and sends explici
 test("old service cannot silently ignore translation policy and running tasks lock credential writes", async () => {
   const f = fixture(); f.state.capabilities = [];
   const u = ui(f); await u.controller.init();
-  assert.equal(u.el("discover").disabled, true); assert.equal(u.el("save-mineru").disabled, true);
+  assert.equal(u.el("discover").disabled, true); assert.equal(u.el("pdf-hybrid").disabled, true);
   await u.controller.previewScope([]); assert.equal(f.posts("/v1/preview").length, 0);
-  f.state.capabilities = ["keys-v1", "mineru-v1", "translation-policy-v1"]; f.state.active = true;
+  f.state.capabilities = ["keys-v1", "page-reader-v1", "translation-policy-v1"]; f.state.active = true;
   await u.controller.tick();
-  for (const id of ["save-config", "save-keys", "save-mineru"]) assert.equal(u.el(id).disabled, true);
+  for (const id of ["save-config", "save-keys"]) assert.equal(u.el(id).disabled, true);
   u.controller.close();
 });
 test("source-only with saved profiles needs only the QC provider key", async () => {
@@ -563,7 +572,7 @@ test("init loads synthetic saved keys into the single password inputs using read
   const u = ui(); await u.controller.init();
   // Gecko owns the password eye and :-moz-revealed. This fake DOM cannot
   // exercise native reveal behavior; that requires real-Gecko acceptance.
-  for (const p of ["glm", "deepseek", "mineru"]) {
+  for (const p of ["glm", "deepseek"]) {
     assert.equal(u.el(p + "-key").value, u.f.keys[p]); assert.equal(u.el(p + "-key").type, "password");
     assert.equal(u.el(p + "-revealed"), null);
     assert.equal(u.el(p + "-reveal") === null, true, `Redundant ${p}-reveal button must not exist`);
@@ -572,7 +581,7 @@ test("init loads synthetic saved keys into the single password inputs using read
   assert.equal(typeof u.controller.revealSecret, "undefined");
   // confirm is the transport contract, not an interactive confirmation dialog.
   assert.deepEqual(u.f.posts("/v1/credentials/reveal").map(r => JSON.parse(r.body)),
-    ["glm", "deepseek", "mineru"].map(provider => ({ provider, confirm: true })));
+    ["glm", "deepseek"].map(provider => ({ provider, confirm: true })));
   assert.ok(u.f.requests.every(r => r.method === "GET" ||
     r.method === "POST" && new URL(r.url).pathname === "/v1/credentials/reveal"));
   assert.equal(u.window.confirms.length, 0); assert.equal(u.timeouts.size, 0); assert.equal(u.f.launches.length, 0);
@@ -580,7 +589,7 @@ test("init loads synthetic saved keys into the single password inputs using read
 });
 test("panel adds no automatic key-hide listeners or timers; unchanged password inputs are not resubmitted", async () => {
   const u = ui(); await u.controller.init();
-  const inputs = ["glm", "deepseek", "mineru"].map(p => u.el(p + "-key"));
+  const inputs = ["glm", "deepseek"].map(p => u.el(p + "-key"));
   for (const target of [u.window, u.doc, ...inputs]) {
     for (const event of ["blur", "focusout", "visibilitychange"]) {
       assert.equal(target.listeners.get(event)?.size || 0, 0, `Unexpected ${event} listener on ${target.id || target.tagName}`);
@@ -589,39 +598,39 @@ test("panel adds no automatic key-hide listeners or timers; unchanged password i
   const requests = u.f.requests.length;
   await u.window.emit("blur");
   u.doc.hidden = true; await u.doc.emit("visibilitychange"); u.doc.hidden = false;
-  for (const p of ["glm", "deepseek", "mineru"]) {
+  for (const p of ["glm", "deepseek"]) {
     await u.el(p + "-key").emit("blur"); await u.el(p + "-key").emit("input");
     assert.equal(u.el(p + "-key").type, "password"); assert.equal(u.el(p + "-key").value, u.f.keys[p]);
   }
   assert.equal(u.f.requests.length, requests); assert.equal(u.timeouts.size, 0);
-  await u.controller.saveConfig(true); await u.controller.saveMineru();
+  await u.controller.saveConfig(true);
   assert.equal(u.f.posts("/v1/keys").length, 0);
   assert.equal(u.f.posts("/v1/mineru").length, 0); assert.equal(u.f.posts("/v1/start").length, 0);
   await u.controller.saveConfig();
   assert.deepEqual(JSON.parse(u.f.posts("/v1/config")[0].body).keys, {});
-  for (const p of ["glm", "deepseek", "mineru"]) {
+  for (const p of ["glm", "deepseek"]) {
     assert.equal(u.el(p + "-key").type, "password"); assert.equal(u.el(p + "-key").value, u.f.keys[p]);
   }
   assert.equal(u.timeouts.size, 0); assert.equal(u.window.confirms.length, 0);
   u.controller.close();
-  for (const p of ["glm", "deepseek", "mineru"]) {
+  for (const p of ["glm", "deepseek"]) {
     assert.equal(u.el(p + "-key").value, ""); assert.equal(u.el(p + "-key").type, "password");
   }
   assert.equal(u.timeouts.size, 0); assert.equal(u.f.client.revealedSensitive.size, 0);
 });
 test("explicit reload replaces key drafts with saved synthetic values without saving them", async () => {
   const u = ui(); await u.controller.init();
-  for (const p of ["glm", "deepseek", "mineru"]) {
+  for (const p of ["glm", "deepseek"]) {
     u.el(p + "-key").value = "synthetic-unsaved-" + p; await u.el(p + "-key").emit("input");
     u.f.keys[p] = "synthetic-reloaded-" + p;
   }
-  await u.el("reload-config").emit("click"); await u.el("reload-mineru").emit("click");
-  for (const p of ["glm", "deepseek", "mineru"]) {
+  await u.el("reload-config").emit("click");
+  for (const p of ["glm", "deepseek"]) {
     assert.equal(u.el(p + "-key").value, u.f.keys[p]); assert.equal(u.el(p + "-key").type, "password");
   }
-  await u.controller.saveConfig(true); await u.controller.saveMineru();
+  await u.controller.saveConfig(true);
   for (const route of ["/v1/config", "/v1/keys", "/v1/mineru", "/v1/start"]) assert.equal(u.f.posts(route).length, 0);
-  assert.equal(u.f.posts("/v1/credentials/reveal").length, 6); assert.equal(u.window.confirms.length, 0);
+  assert.equal(u.f.posts("/v1/credentials/reveal").length, 4); assert.equal(u.window.confirms.length, 0);
   u.controller.close();
 });
 test("late init or reload cannot resurrect keys or polling after the panel closes", async () => {
@@ -636,7 +645,7 @@ test("late init or reload cannot resurrect keys or polling after the panel close
     u.window.close(); const requests = u.f.requests.length;
     resolve({ status: 200, data: { provider: "glm", key: "synthetic-late-secret", source: "encrypted" } });
     await pending;
-    for (const p of ["glm", "deepseek", "mineru"]) {
+    for (const p of ["glm", "deepseek"]) {
       assert.equal(u.el(p + "-key").value, ""); assert.equal(u.el(p + "-key").type, "password");
     }
     assert.deepEqual(u.controller.loadedKeys, {}); assert.equal(u.f.client.revealedSensitive.size, 0);
@@ -657,7 +666,7 @@ test("blur during initial key loading still fills the password input without pro
   await pending;
   assert.equal(u.el("glm-key").value, "synthetic-late-blur"); assert.equal(u.el("glm-key").type, "password");
   assert.equal(u.window.confirms.length, 0); assert.equal(u.timeouts.size, 0);
-  assert.equal(u.f.posts("/v1/credentials/reveal").length, 3); u.controller.close();
+  assert.equal(u.f.posts("/v1/credentials/reveal").length, 2); u.controller.close();
 });
 test("failed model requests never cite the unrelated completed paper report", async () => {
   const u = ui(); await u.controller.init(); u.controller.report = "C:\\reports\\old-paper.md";
@@ -670,8 +679,9 @@ test("connection failure during operation permits manual reconnect and resumes p
   const u = ui(); await u.controller.init(); await u.controller.previewScope([]);
   u.f.online = false; await u.controller.tick(); assert.equal(u.controller.connected, false);
   assert.equal(u.el("connect").disabled, false); const n = u.f.requests.length;
-  await u.controller.tick(); assert.equal(u.f.requests.length, n);
-  u.f.online = true; await u.controller.connect(true); await u.controller.tick();
+  await u.controller.tick(); assert.equal(u.f.requests.length, n+1);
+  assert.equal(u.f.requests.at(-1).method, "GET");
+  u.f.online = true; await u.controller.tick(); assert.equal(u.controller.connected, true); await u.controller.tick();
   assert.equal(u.controller.preview.preview_id, RUN); assert.equal(u.f.posts("/v1/preview").length, 1); u.controller.close();
 });
 test("lost start response allows explicit same-preview retry; no automatic resend", async () => {
@@ -690,7 +700,7 @@ test("close while operation runs clears timers, secrets and listeners without ca
   const u = ui(); await u.controller.init(); await u.controller.previewScope([]);
   const n = u.f.requests.length; u.el("glm-key").value = "unsaved-synthetic-key"; u.window.close();
   assert.equal(u.intervals.size, 0); assert.equal(u.el("glm-key").value, "");
-  for (const p of ["glm", "deepseek", "mineru"]) {
+  for (const p of ["glm", "deepseek"]) {
     assert.equal(u.el(p + "-key").value, ""); assert.equal(u.el(p + "-key").type, "password");
   }
   assert.equal(u.timeouts.size, 0); assert.equal(u.f.client.sensitive.size, 0); assert.equal(u.f.client.revealedSensitive.size, 0);
@@ -800,7 +810,7 @@ test("disabled primary actions have adjacent explanations and submitted start on
 
 function taskFixture(view, active = false) {
   const f = fixture(); f.state = { active, text: "synthetic current", view: structuredClone(view) };
-  const capabilities = ["keys-v1", "mineru-v1", "translation-policy-v1", "credential-reveal-v1", "model-profiles-v2", "model-test-role-v1", "pause-resume-v1", "history-v1", "item-selection-v1"];
+  const capabilities = ["keys-v1", "page-reader-v1", "translation-policy-v1", "credential-reveal-v1", "model-profiles-v2", "model-test-role-v1", "pause-resume-v1", "history-v1", "item-selection-v1"];
   f.history = [structuredClone(view)];
   f.override = r => {
     const path = new URL(r.url).pathname;
@@ -856,6 +866,33 @@ test("history failures keep previous rows and cannot overwrite settings feedback
   u.controller.message("设置已保存"); await u.el("refresh-history").emit("click");
   assert.equal(u.controller.connected, true); assert.equal(u.el("history-rows").children[0], row);
   assert.equal(u.el("message").textContent, "设置已保存"); assert.match(u.el("history-notice").textContent, /history unavailable/);
+  u.controller.close();
+});
+
+test("qc-control stop is manual, bounded and never resumes by itself", async () => {
+  const f = taskFixture({ id: RUN, status: "running", can_pause: true }, true);
+  f.state.capabilities = ["pause-resume-v1","qc-control-v1","translation-policy-v1"];
+  const u = ui(f);
+  await u.controller.init();
+  assert.equal(u.el("stop-qc").hidden, false);
+  u.window.confirmResult = true;
+  await u.el("stop-qc").emit("click");
+  assert.equal(JSON.parse(f.posts("/v1/pause")[0].body).stop, true);
+  assert.match(u.el("task-notice").textContent,/已发出的请求/);
+  assert.equal(f.posts("/v1/resume").length,0);
+  u.controller.close();
+});
+
+test("single QC remains pausable during remedy polling", async () => {
+  const f = taskFixture({id:RUN, status:"completed"});
+  f.state.single_qc = {run:RUN, citekey:"Example", qc:{completed:25,total:28,cached:25,requests:1,retries:0,splits:0,inflight:[26]}};
+  const u=ui(f);
+  await u.controller.init();
+  assert.match(u.el("single-status").textContent,/25\/28/);
+  assert.equal(u.el("single-control").hidden,false);
+  u.controller.busy=true; u.window.confirmResult=true;
+  await u.el("single-pause").emit("click");
+  assert.equal(JSON.parse(f.posts("/v1/pause")[0].body).single,true);
   u.controller.close();
 });
 
@@ -920,9 +957,9 @@ test("preview summary separates discovered, executable and deferred with visible
       blocked: ["IntakeBlocked: missing/unmapped publicationTitle: 'Geoscientific Model Development'"] }] };
   await u.controller.previewScope(u.controller.keys); await u.controller.tick();
   assert.equal(u.el("deferred-notice").hidden, false);
-  assert.match(u.el("deferred-notice").textContent, /9UTJAVFW/);
-  assert.match(u.el("deferred-notice").textContent, /Geoscientific Model Development/);
-  assert.match(u.el("deferred-notice").textContent, /暂缓条目/);
+  assert.match(u.el("preview-rows").textContent, /9UTJAVFW/);
+  assert.match(u.el("preview-rows").textContent, /Geoscientific Model Development/);
+  assert.match(u.el("deferred-notice").textContent, /需处理 1 篇/);
   assert.match(u.el("selection-notice").textContent, /发现 2 篇：可执行 1 篇、暂缓 1 篇/);
   assert.match(u.el("operation").textContent, /发现 2 篇 · 可执行 1 篇 · 暂缓 1 篇/);
   assert.match(u.el("message").textContent, /暂缓 1 篇/);
@@ -949,12 +986,48 @@ test("explicit blocked-only items count as deferred and keep start disabled", as
   assert.match(u.el("operation").textContent, /发现 1 篇 · 可执行 0 篇 · 暂缓 1 篇/);
   assert.match(u.el("selection-notice").textContent, /发现 1 篇：可执行 0 篇、暂缓 1 篇/);
   assert.equal(u.el("deferred-notice").hidden, false);
-  assert.match(u.el("deferred-notice").textContent, /Broken2026-EN（ABCDEFG2） Corrupt fulltext item/);
-  assert.match(u.el("deferred-notice").textContent, /无法读取或解析/);
+  assert.match(u.el("preview-rows").textContent, /Broken2026-EN.*Corrupt fulltext item/);
+  assert.match(u.el("preview-rows").textContent, /无法读取或解析/);
   assert.equal(u.el("preview-rows").children.length, 1);  // no duplicated table row
   assert.equal(u.el("start").disabled, true);
-  assert.match(u.el("start-reason").textContent, /至少勾选一篇文献/);
+  assert.match(u.el("start-reason").textContent, /本次预演没有可执行文献/);
   await u.controller.start(); assert.equal(u.f.posts("/v1/start").length, 0);
+  u.controller.close();
+});
+
+test("each deferred attachment has local help, opens its parent and previews only that paper", async () => {
+  const u = ui(); await u.controller.init(true);
+  const keys = ["5XPXJDGR", "3DAHPVCG", "2KV493S6", "FHDKNPG4", "PU4NMDN4", "6U6YX7VE"];
+  u.f.preview = { preview_id: RUN, text: "附件预演", items: [], deferred: keys.map((key, i) => ({
+    key, title: i === 2 || i === 5 ? "Echoes from the ocean" : "Paper " + i,
+    blocked: [i < 2 ? "IntakeBlocked: unsupported linked attachment: FLEN7LE5" :
+      "IntakeBlocked: no PDF; a clean primary is required"]
+  })) };
+  await u.controller.previewScope([]); await u.controller.tick();
+  const opened = [];
+  u.host.openZoteroItem = key => opened.push(key);
+  const rows = u.el("preview-rows").children;
+  assert.equal(rows.length, keys.length);
+  assert.equal(u.el("start").disabled, true);
+  for (const [i, row] of rows.entries()) {
+    const help = row.children.at(-1).children.find(child => child.tagName === "details");
+    assert.ok(help);
+    assert.equal(help.children[0].textContent, "查看原因与处置");
+    assert.match(help.children[1].textContent, i < 2 ? /网页链接可以保留/ : /全文 PDF/);
+    await help.children.find(child => child.openItemKey === keys[i]).emit("click");
+    assert.ok(help.children.some(child => child.preflightKey === keys[i]));
+  }
+  assert.deepEqual(opened, keys);
+  const help = rows.at(-1).children.at(-1).children.find(child => child.tagName === "details");
+  u.el("refresh-source").checked = true;
+  u.f.preview = { preview_id: RUN, text: "全文已补齐", items: [{key: keys.at(-1), title: "Echoes from the ocean"}], deferred: [] };
+  await help.children.find(child => child.preflightKey).emit("click"); await u.controller.tick();
+  const request = JSON.parse(u.f.posts("/v1/preview").at(-1).body);
+  assert.deepEqual(request.keys, [keys.at(-1)]);
+  assert.ok(!request.refresh_source);
+  assert.equal(u.el("start").disabled, false);
+  assert.equal(u.f.posts("/v1/start").length, 0);
+  assert.equal(u.f.posts("/v1/remedy").length, 0);
   u.controller.close();
 });
 
@@ -969,9 +1042,9 @@ test("automatic mixed preview merges blocked items into the deferred summary wit
   assert.match(u.el("operation").textContent, /发现 3 篇 · 可执行 1 篇 · 暂缓 2 篇/);
   assert.match(u.el("selection-notice").textContent, /发现 3 篇：可执行 1 篇、暂缓 2 篇/);
   const notice = u.el("deferred-notice").textContent;
-  assert.match(notice, /Gallmeier2023GMD-EvaluationLLC4320（9UTJAVFW） Evaluation of LLC4320/);
-  assert.match(notice, /Blocked2026-EN（ABCDEFG3） Blocked in items/);
-  assert.equal(notice.split("\n").length, 3);  // header + two deduplicated entries
+  assert.match(u.el("preview-rows").textContent, /Gallmeier2023GMD-EvaluationLLC4320.*Evaluation of LLC4320/);
+  assert.match(u.el("preview-rows").textContent, /Blocked2026-EN.*Blocked in items/);
+  assert.equal(notice.split("\n").length, 2);  // header + two deduplicated entries
   assert.ok(!notice.includes("Ready2026"));
   assert.equal(u.el("preview-rows").children.length, 3);  // table rows unchanged: 2 items + 1 deferred
   assert.equal(u.el("start").disabled, false);
@@ -1009,8 +1082,8 @@ test("overlapping items and deferred arrays deduplicate counts and notice by key
   assert.match(u.el("operation").textContent, /发现 3 篇 · 可执行 1 篇 · 暂缓 2 篇/);
   assert.match(u.el("selection-notice").textContent, /发现 3 篇：可执行 1 篇、暂缓 2 篇/);
   const notice = u.el("deferred-notice").textContent;
-  assert.equal(notice.split("\n").length, 3);  // header + two unique entries
-  assert.equal(notice.split("Blocked2026-EN").length - 1, 1);  // listed exactly once
+  assert.equal(notice.split("\n").length, 2);  // header + two unique entries
+  assert.equal(u.el("preview-rows").textContent.split("Blocked2026-EN").length - 1, 1);  // listed exactly once
   assert.ok(!notice.includes("Ready2026"));
   u.controller.close();
 });
@@ -1160,7 +1233,7 @@ test("blocked preflight child with can_resume true allows a manual retry of its 
 test("old backend capabilities disable all task writes with explicit passive upgrade guidance", async () => {
   for (const active of [false, true]) {
     const f = taskFixture({ id: RUN, status: active ? "running" : "blocked", can_pause: true, can_resume: true, can_resume_finalize: true }, active);
-    f.state.capabilities = ["keys-v1", "mineru-v1", "translation-policy-v1", "model-profiles-v2", "model-test-role-v1"];
+    f.state.capabilities = ["keys-v1", "page-reader-v1", "translation-policy-v1", "model-profiles-v2", "model-test-role-v1"];
     const u = ui(f); await u.controller.init();
     for (const action of ["pause", "resume", "resume-finalize"]) {
       assert.equal(u.el(action).disabled, true);

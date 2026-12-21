@@ -167,7 +167,18 @@ test("read-only open never launches; failed launch handshake is bounded", async 
   const f = fixture(); f.manifest = null;
   await assert.rejects(f.client.connect(false), { code: "MISSING" }); assert.equal(f.launches.length, 0);
   await assert.rejects(f.client.connect(true), { code: "LAUNCH" });
-  assert.equal(f.launches.length, 1); assert.equal(f.sleeps.length, 8);
+  assert.equal(f.launches.length, 1);
+  assert.ok(f.sleeps.length > 0 && f.sleeps.length <= 60);
+  assert.ok(f.sleeps.reduce((sum,n)=>sum+n,0)<=30000);
+});
+
+test('cold bridge startup lasting beyond four seconds is confirmed without a second launch', async()=>{
+  const f=fixture();f.online=false;
+  f.io.sleep=async ms=>{f.sleeps.push(ms);if(f.sleeps.length>=10)f.online=true;};
+  const status=await f.client.connect(true);
+  assert.equal(status.active,false);
+  assert.equal(f.launches.length,1);
+  assert.equal(f.sleeps.length,10);
 });
 test("invalid descriptor does not launch or send credentials", async () => {
   const f = fixture(); f.manifest.host = "attacker.invalid";
@@ -257,22 +268,24 @@ test("close during auth refresh prevents a second reveal and descriptor resurrec
 test("closed client cannot retain credentials passed to save methods", async () => {
   const f = fixture(); f.client.close();
   await assert.rejects(f.client.saveKeys({ glm: "synthetic-close-only" }), { code: "CLOSED" });
-  await assert.rejects(f.client.saveMineru("synthetic-close-only"), { code: "CLOSED" });
+  assert.equal(f.client.saveMineru, undefined);
   await assert.rejects(f.client.saveConfig(f.publicConfig.config, { glm: "synthetic-close-only" }), { code: "CLOSED" });
   assert.equal(f.requests.length, 0); assert.equal(f.client.sensitive.size, 0);
 });
-test("MinerU save and key-only save have fixed routes and never echo keys", async () => {
+test("PDF modes are explicit, legacy credential route is denied and key-only saves redact", async () => {
   const f = fixture();
-  const value = await f.client.saveMineru("synthetic-mineru-token");
-  assert.deepEqual(value, { configured: true, saved: true, source: "encrypted" });
-  assert.deepEqual(JSON.parse(f.posts("/v1/mineru")[0].body), { key: "synthetic-mineru-token" });
+  const spec = { keys: [], workers:1, chunk_parallel:1, limit:0 };
+  assert.equal(Bridge.previewBody(spec).pdf_mode, undefined);
+  assert.equal(Bridge.previewBody({...spec,pdf_mode:"vision"}).pdf_mode, "vision");
+  assert.throws(() => Bridge.previewBody({...spec,pdf_mode:"unknown"}), {code:"INPUT"});
+  await assert.rejects(f.client.request("GET", "/v1/mineru"));
   await f.client.saveKeys({ glm: "synthetic-glm-only", deepseek: "" });
   assert.deepEqual(JSON.parse(f.posts("/v1/keys")[0].body), { keys: { glm: "synthetic-glm-only" } });
-  assert.equal(f.client.redact("synthetic-mineru-token synthetic-glm-only"), "[已隐藏] [已隐藏]");
+  assert.equal(f.client.redact("synthetic-glm-only"), "[已隐藏]");
   for (const key of ["bad inner space", "bad\nheader", "密钥", "x".repeat(4097)]) {
-    await assert.rejects(f.client.saveMineru(key), { code: "INPUT" });
+    await assert.rejects(f.client.saveKeys({glm:key}), { code: "INPUT" });
   }
-  assert.equal(f.posts("/v1/mineru").length, 1);
+  assert.equal(f.posts("/v1/mineru").length, 0);
 });
 test("translation is true by default and never string-coerced", () => {
   const value = { keys: [], workers: 1, chunk_parallel: 1, limit: 0 };
@@ -284,7 +297,7 @@ test("translation is true by default and never string-coerced", () => {
 });
 test("explicit secret reveal is a fixed authenticated POST and never an operation or automatic GET", async () => {
   const f = fixture();
-  await f.client.getStatus(); await f.client.getConfig(); await f.client.getMineru();
+  await f.client.getStatus(); await f.client.getConfig();
   assert.equal(f.posts("/v1/credentials/reveal").length, 0);
   await assert.rejects(f.client.request("GET", "/v1/credentials/reveal"), { code: "ROUTE" });
   await assert.rejects(f.client.revealKey("unknown"), { code: "INPUT" });

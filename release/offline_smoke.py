@@ -30,7 +30,7 @@ def smoke():
     import library_sync
     import sync
     import model_api
-    import mineru_credentials
+    import library_pdf
     import glm_concurrency
     import library_qa
     import library_discovery
@@ -44,7 +44,7 @@ def smoke():
     assert common.REPORTS == paths.REPORTS
     assert library_sync.LIBRARY == paths.LIBRARY == sync.LIB == library_qa.LIBRARY == intake_new.LIB
     assert model_api.DEFAULT_CONFIG == paths.SECRETS / "model_api.dpapi"
-    assert mineru_credentials.DEFAULT_PATH == paths.SECRETS / "mineru_api.dpapi"
+    assert library_pdf.MODES[0] == "local"
     assert glm_concurrency.ROOT.is_relative_to(paths.DATA)
     assert not citekey_reformat_prep.PINS and not attachments_normalize_prep.EXPLICIT_RENAMES
     # beta.15: the distribution ships a PUBLIC base acronym table next to the
@@ -79,7 +79,7 @@ def smoke():
         with fitz.open(file) as check:
             assert "synthetic PDF" in check[0].get_text()
         assert yaml.safe_load("synthetic: true")["synthetic"] is True
-    modules = ["library_plugin_bridge", "library_control", "library_intake", "library_resume", "qc_glm", "mineru_client", "zotero_local"]
+    modules = ["library_plugin_bridge", "library_control", "library_intake", "library_resume", "qc_glm", "library_pdf", "zotero_local"]
     for name in modules:
         importlib.import_module(name)
     return {"result": "PASS", "python": sys.version.split()[0], "pdf": fitz.VersionBind, "mupdf": fitz.VersionFitz,

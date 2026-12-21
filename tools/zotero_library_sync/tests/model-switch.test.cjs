@@ -3,7 +3,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { Bridge, fixture, ui, OP, RUN } = require("./helpers.cjs");
 
-const REBIND_CAPS = ["keys-v1", "mineru-v1", "translation-policy-v1", "model-choices-v1",
+const REBIND_CAPS = ["keys-v1", "page-reader-v1", "translation-policy-v1", "model-choices-v1",
   "credential-reveal-v1", "model-profiles-v2", "model-test-role-v1", "preview-rebind-v1", "catalog-cache-v1"];
 const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 
