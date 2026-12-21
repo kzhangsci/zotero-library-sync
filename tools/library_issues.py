@@ -1,4 +1,4 @@
-# Library Sync standalone export; LicensePending. See release/BUILD.md.
+# Library Sync standalone export; Original source MIT; bundled distribution AGPL. See release/DISTRIBUTION_LICENSE.md.
 from __future__ import annotations
 import datetime as dt
 import json
@@ -6,7 +6,7 @@ import os
 import re
 from pathlib import Path
 ISSUES_SCHEMA = 1
-STATUSES = ('new', 'incomplete', 'needs_repair', 'missing_pdf', 'complete', 'excluded')
+STATUSES = ('new', 'incomplete', 'needs_repair', 'missing_pdf', 'complete', 'excluded', 'manual')
 CATEGORIES = {'valid_existing': '已有产物可复核/可采纳', 'legacy_format': '旧版元数据/格式需迁移', 'translation': '译文对照/内容问题', 'english_qc': '原文/质检/解析问题', 'missing_pdf': '缺少正本 PDF 或路径失效', 'identity': '身份/重复/来源冲突', 'api': 'API/鉴权/超时/限流', 'user_modified': '用户已修改的产物', 'pending_paused': '等待/已暂停', 'other': '其他'}
 QA_CODE_CATEGORIES = {'quote_coverage': 'translation', 'quote_source': 'translation', 'translation_marker': 'translation', 'translation_empty': 'translation', 'translation_placeholder': 'translation', 'translation_orphan': 'translation', 'translation_unchanged': 'translation', 'translation_short': 'translation', 'structure_coverage': 'translation', 'references_changed': 'translation', 'formula_mismatch': 'translation', 'image_coverage': 'translation', 'zh_preamble': 'translation', 'quote_format': 'translation', 'metadata_missing': 'legacy_format', 'metadata_citekey': 'legacy_format', 'metadata_zotero_key': 'legacy_format', 'metadata_zotero_link': 'legacy_format', 'metadata_mismatch': 'legacy_format', 'metadata_source': 'legacy_format', 'source_pdf': 'legacy_format', 'front_matter': 'legacy_format', 'qc_mismatch': 'legacy_format', 'filename_key': 'legacy_format', 'folder_missing': 'english_qc', 'fulltext_count': 'english_qc', 'note_missing': 'english_qc', 'qc_missing': 'english_qc', 'body_empty': 'english_qc', 'encoding': 'english_qc', 'read_error': 'english_qc', 'translation_missing': 'english_qc', 'image_path': 'english_qc', 'image_missing': 'english_qc', 'image_syntax': 'english_qc', 'image_empty': 'english_qc', 'formula_unbalanced': 'english_qc', 'primary_pdf': 'identity', 'primary_pdf_missing': 'missing_pdf', 'expected_key': 'identity', 'folder_key': 'identity', 'active_lock': 'pending_paused', 'input_changed': 'other'}
 IDENTITY_PATTERNS = ('ambiguous attachment role', 'duplicate primary', 'duplicate primary/annotated', 'needs rekey', 'citation key collides', 'pinned citation key', 'identity changed', '正本路径', '附件记录或角色已变化', '重复 citekey')
@@ -113,6 +113,22 @@ def _fingerprints(paper):
             evidence['content_sha256'] = {str(k): v for k, v in hashes.items()}
     return evidence
 
+def substantive_reasons(reasons):
+    hints = ('超出本批上限', '保留到下次确认', '指纹未变化', '检测新增不会自动重发模型')
+    result = []
+    for reason in reasons or []:
+        for part in re.split('[；;]', str(reason)):
+            part = part.strip()
+            if part and (not any((part.startswith(hint) for hint in hints))) and (part not in result):
+                result.append(part)
+    return result
+
+def assert_automatic_allowed(runs, papers):
+    items = load(runs).get('items', {})
+    manual = [p.get('citekey') or p.get('key') for p in papers if items.get(p.get('key'), {}).get('status') == 'manual']
+    if manual:
+        raise RuntimeError('任务包含人工维护文献；请使用单篇登记与索引，或先撤销人工维护：' + ', '.join(manual))
+
 def record_result(ledger, state):
     status = state.get('status')
     if status not in ('completed', 'partial', 'blocked', 'attention'):
@@ -124,13 +140,19 @@ def record_result(ledger, state):
             continue
         paper = papers.get(key, {})
         entry = ledger['items'].setdefault(key, {})
+        if entry.get('status') == 'manual' or (entry.get('status') == 'complete' and entry.get('evidence', {}).get('sync_status') == 'indexed'):
+            continue
         previous = dict(entry)
         entry.update(citekey=paper.get('citekey') or entry.get('citekey', ''), title=paper.get('title') or entry.get('title', ''), run_id=state.get('id'), updated=stamp)
         if paper.get('qa', {}).get('ok') is True and paper.get('index'):
             entry['status'] = 'complete'
             entry['reasons'] = []
+        elif paper.get('qa', {}).get('ok') is True:
+            entry['status'] = 'incomplete'
+            entry['reasons'] = ['单篇验收已通过，等待原任务索引/Git 收尾；无需重做内容']
+            entry['classification'] = [{'category': 'pending_paused', 'label': '等待收尾', 'evidence': []}]
         elif paper:
-            verdict = 'failed' if paper.get('exit_code') not in (None, 75) or paper.get('qa', {}).get('ok') is False else 'incomplete'
+            verdict = 'failed' if paper.get('exit_code') not in (None, 0, 75) or paper.get('qa', {}).get('ok') is False else 'incomplete'
             if verdict == 'failed':
                 qa = paper.get('qa') if isinstance(paper.get('qa'), dict) else {}
                 codes = sorted({str(e.get('code')) for e in qa.get('errors', []) if isinstance(e, dict) and e.get('code')})
@@ -150,8 +172,13 @@ def record_result(ledger, state):
         key = item.get('key')
         if not re.fullmatch('[A-Z0-9]{8}', key or ''):
             continue
+        reasons = substantive_reasons(item.get('blocked', item.get('reasons', [])))
+        if not reasons or item.get('issue_status') or item.get('discovery_status') in ('backlog', 'closeout', 'user_modified', 'attention'):
+            continue
         entry = ledger['items'].setdefault(key, {})
-        entry.update(citekey=item.get('citekey') or entry.get('citekey', ''), run_id=state.get('id'), updated=stamp, reasons=[str(x)[:300] for x in item.get('blocked', item.get('reasons', []))])
+        if entry.get('status') in ('complete', 'excluded', 'manual'):
+            continue
+        entry.update(citekey=item.get('citekey') or entry.get('citekey', ''), run_id=state.get('id'), updated=stamp, reasons=[x[:300] for x in reasons])
         categories = classify_reasons(entry['reasons'])
         names = {row['category'] for row in categories}
         if entry.get('status') in ('complete', 'excluded'):
@@ -168,8 +195,9 @@ def record_disposition(ledger, key, *, action, resulting_status, reasons=(), rel
         raise ValueError('invalid resulting status')
     entry = ledger['items'].setdefault(key, {'status': 'new', 'citekey': '', 'title': '', 'reasons': [], 'dispositions': [], 'updated': None})
     entry['dispositions'] = entry.get('dispositions', [])
-    entry['dispositions'].append({'action': action, 'status': resulting_status, 'reasons': [str(x)[:300] for x in reasons], 'at': dt.datetime.now().isoformat(timespec='seconds'), 'previous_status': entry.get('status', 'new'), 'release_hold': bool(release_hold)})
+    entry['dispositions'].append({'action': action, 'status': resulting_status, 'reasons': [str(x)[:300] for x in reasons], 'at': dt.datetime.now().isoformat(timespec='seconds'), 'previous_status': entry.get('status', 'new'), 'previous_fields': {k: entry.get(k) for k in ('reasons', 'evidence', 'hold_released', 'classification')}, 'release_hold': bool(release_hold)})
     entry['status'] = resulting_status
+    entry['reasons'] = [str(x)[:300] for x in reasons]
     entry['updated'] = dt.datetime.now().isoformat(timespec='seconds')
     entry['hold_released'] = bool(entry.get('hold_released') or release_hold)
     if evidence:
@@ -184,6 +212,11 @@ def undo_disposition(ledger, key):
         raise RuntimeError('该条目没有可撤销的处置记录')
     last = entry['dispositions'].pop()
     entry['status'] = last.get('previous_status', 'new')
+    for field, value in last.get('previous_fields', {}).items():
+        if value is None:
+            entry.pop(field, None)
+        else:
+            entry[field] = value
     entry['updated'] = dt.datetime.now().isoformat(timespec='seconds')
     if not entry['dispositions']:
         entry.pop('hold_released', None)

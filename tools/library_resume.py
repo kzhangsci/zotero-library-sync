@@ -1,4 +1,4 @@
-# Library Sync standalone export; LicensePending. See release/BUILD.md.
+# Library Sync standalone export; Original source MIT; bundled distribution AGPL. See release/DISTRIBUTION_LICENSE.md.
 from __future__ import annotations
 import copy
 import datetime as dt
@@ -116,9 +116,53 @@ def source_record(run_id):
     if set(state.get('requested', [])) != {p['key'] for p in papers}:
         raise RuntimeError('Original requested batch is not fully successful')
     legacy = 'baseline' not in state
+    guards = {str(path): digest}
     if legacy and (run_id != LEGACY_RUN or {p['key']: (p['citekey'], p.get('primary_key')) for p in papers} != LEGACY_PAPERS):
         raise RuntimeError('Missing ownership baseline; legacy recovery is not supported in this distribution')
-    for p in papers:
+    for position, p in enumerate(papers):
+        if not re.fullmatch('[A-Z0-9]{8}', str(p.get('key', ''))):
+            raise RuntimeError('Invalid original paper key')
+        baseline_path = safe_path(s.RUNS, run_id + f"/remedy_baseline_{p['key']}.json")
+        if not legacy and baseline_path.is_file():
+            from library_remedy import _effective_paper, PUBLISH_SCOPE
+            baseline_digest = s.sha256(baseline_path)
+            saved = read_json(baseline_path)
+            if not isinstance(saved.get('attempt'), str) or not RUN_ID.fullmatch(saved['attempt']):
+                raise RuntimeError('单篇处置凭据编号无效')
+            completion_path = safe_path(s.RUNS, saved['attempt'] + '/remedy_state.json')
+            completion_digest = s.sha256(completion_path)
+            record = read_json(completion_path)
+            if record.get('status') != 'completed' or record.get('result', {}).get('ok') is not True or saved.get('attempt') != record.get('run_id') or (record.get('key') != p['key']) or (record.get('source_run') != run_id) or (record.get('action') not in (*PUBLISH_SCOPE, 'adopt_existing')):
+                raise RuntimeError('单篇处置尚未完成或凭据不一致；未进入收尾')
+            candidate = _effective_paper(s.RUNS, run_id, p)
+            if (candidate.get('qa') or {}).get('ok') is not True:
+                raise RuntimeError('单篇处置产物在验收后变化；请复查')
+            folder = safe_path(s.LIBRARY, 'papers/' + p['citekey'])
+            published = set(record['result'].get('published', []))
+            if record['action'] == 'adopt_existing':
+                scope = ('EN', 'MD', 'ZH')
+                published = {str(folder / (p['citekey'] + '_' + kind + '.md')) for kind in scope}
+            else:
+                scope = PUBLISH_SCOPE[record['action']]
+            for name in published:
+                member = Path(name)
+                if not member.is_absolute() or not member.is_relative_to(folder):
+                    raise RuntimeError('处置发布路径超出文献目录或不是规范路径')
+                safe_path(s.LIBRARY, member.relative_to(s.LIBRARY).as_posix())
+                relative = member.relative_to(folder)
+                if not (scope == ('*',) and (relative.parts[0] == 'assets' or member.name in {p['citekey'] + '_' + kind + '.md' for kind in ('EN', 'MD', 'ZH')}) or (len(relative.parts) == 1 and member.name in {p['citekey'] + '_' + kind + '.md' for kind in scope})):
+                    raise RuntimeError('处置发布路径超出动作范围')
+            fresh = s.validate_completed_paper(candidate)
+            if candidate['qa']['ok'] is not True:
+                raise RuntimeError('单篇处置收尾前复验未通过')
+            historical = state.get('qa_frozen', {})
+            normalized_published = {str(Path(name).resolve()) for name in published}
+            if any((str(Path(name).resolve()) not in normalized_published and historical.get(name) != value for name, value in fresh.items())):
+                raise RuntimeError('处置范围外的原文、笔记、图片或 PDF 变化；未进入收尾')
+            state.setdefault('qa_frozen', {}).update(fresh)
+            p = candidate
+            papers[position] = p
+            guards.update({str(baseline_path): baseline_digest, str(completion_path): completion_digest})
         if not re.fullmatch('[^<>:"/\\\\|?*\\x00-\\x1f]+', p['citekey']):
             raise RuntimeError('Invalid citekey path component')
         safe_path(s.LIBRARY, 'papers/' + p['citekey'])
@@ -135,8 +179,8 @@ def source_record(run_id):
             required.add(zh_name)
         if not required <= set(hashes) <= required | {zh_name} or not all((isinstance(h, str) and SHA.fullmatch(h) for h in hashes.values())):
             raise RuntimeError('Invalid original QA hashes')
-    s.assert_hashes({str(path): digest}, 'Original receipt')
-    return (state, {str(path): digest}, legacy)
+    s.assert_hashes(guards, 'Original and remedy receipts')
+    return (state, guards, legacy)
 
 def assert_no_previous_attempt(run_id, current_id=None):
     for path in s.RUNS.glob('*/state.json'):
@@ -189,6 +233,8 @@ def prepare(client, run_id, reviewed_changes=None, current_id=None):
     s.assert_idle()
     assert_no_previous_attempt(run_id, current_id)
     original, guards, legacy = source_record(run_id)
+    from library_issues import assert_automatic_allowed
+    assert_automatic_allowed(s.RUNS, original.get('papers', []))
     s.assert_unstaged()
     dirty, tools_dirty = (s.dirty_paths(s.LIBRARY), s.dirty_paths(s.state_repo()))
     if any((p.startswith('indexes/') for p in dirty)):
@@ -265,10 +311,20 @@ def prepare(client, run_id, reviewed_changes=None, current_id=None):
     return dict(original=original, papers=papers, frozen=frozen, before=before, owned=owned, source_map=source_map, dirty=baseline_dirty, tools_dirty=tools_dirty, before_index=before_index, guards=guards, receipt=receipt)
 
 def assert_workflow_available():
-    import msvcrt
     path = s.RUNS / 'workflow.lock'
     if not path.exists():
         return
+    if os.name != 'nt':
+        from library_platform import IS_MAC, posix_guard
+        if not IS_MAC:
+            raise RuntimeError('Unsupported operating system')
+        try:
+            with posix_guard(path):
+                pass
+        except OSError as error:
+            raise RuntimeError('Another workflow holds the lock; recovery preview stopped') from error
+        return
+    import msvcrt
     with path.open('rb') as stream:
         try:
             msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)

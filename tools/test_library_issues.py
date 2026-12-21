@@ -89,6 +89,24 @@ class LedgerTests(unittest.TestCase):
         ledger = issues.record_result(ledger, other)
         self.assertEqual(ledger["items"]["ZZZZ9999"]["status"], "needs_repair")
 
+    def test_queue_hints_are_not_failures_and_attention_does_not_rewrite_evidence(self):
+        ledger=issues.empty()
+        row={"key":"QUEUE001", "blocked":["超出本批上限；保留到下次确认"]}
+        result=issues.record_result(ledger,{"status":"partial","id":"batch","deferred":[row]})
+        self.assertEqual(result["items"],{})
+        ledger["items"]["FAILED01"]={"status":"needs_repair","run_id":"original","reasons":["bad content"]}
+        before=json.loads(json.dumps(ledger))
+        result=issues.record_result(ledger,{"status":"partial","id":"later","deferred":[
+            {"key":"FAILED01","issue_status":"needs_repair","blocked":["bad content","指纹未变化；检测新增不会自动重发模型"]}]})
+        self.assertEqual(result,before)
+
+    def test_zero_exit_without_index_is_incomplete_not_worker_failure(self):
+        result=issues.record_result(issues.empty(),{"status":"blocked","id":"batch","requested":["PASSED01"],
+            "papers":[{"key":"PASSED01","exit_code":0,"qa":{"ok":True}}]})
+        row=result["items"]["PASSED01"]
+        self.assertEqual(row["status"],"incomplete")
+        self.assertNotIn("worker",str(row["reasons"]))
+
     def test_interrupted_and_paused_runs_record_nothing(self):
         ledger = issues.record_result(issues.empty(), {"status": "interrupted", "requested": ["ABCDEFG2"], "papers": []})
         self.assertEqual(ledger["items"], {})

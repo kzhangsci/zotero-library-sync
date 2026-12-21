@@ -1,4 +1,4 @@
-# Library Sync standalone export; LicensePending. See release/BUILD.md.
+# Library Sync standalone export; Original source MIT; bundled distribution AGPL. See release/DISTRIBUTION_LICENSE.md.
 from __future__ import annotations
 import argparse
 import datetime as dt
@@ -137,6 +137,26 @@ def yaml_block(fields: dict) -> str:
             lines.append(f'{k}: {v}')
     return '---\n' + '\n'.join(lines) + '\n---\n'
 
+def reading_figures(body: str, md: Path) -> tuple[str, dict]:
+    from library_qa import IMAGE, _images
+    catalogs = list(md.parent.glob('*content_list.json'))
+    figures, protected = (set(), set())
+    if len(catalogs) == 1:
+        try:
+            rows = json.loads(catalogs[0].read_text(encoding='utf-8'))
+            if isinstance(rows, list):
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    target = str(row.get('img_path') or '').replace('\\', '/')
+                    if target:
+                        (figures if row.get('type') == 'image' else protected).add(target)
+        except (OSError, ValueError):
+            pass
+    removed = figures - protected
+    body = IMAGE.sub(lambda match: '' if match[1].strip('<>').replace('\\', '/') in removed else match[0], body)
+    return (body, {'image_policy': 'manual_figures', 'managed_images': json.dumps(_images(body), ensure_ascii=False)})
+
 def scan_library() -> dict[str, Path]:
     out: dict[str, Path] = {}
     for folder in (LIB / 'papers').iterdir() if (LIB / 'papers').is_dir() else []:
@@ -166,7 +186,7 @@ _windows_locks = {}
 def acquire(folder: Path, step: str, worker: str) -> bool:
     folder.mkdir(parents=True, exist_ok=True)
     p = lock_path(folder, step)
-    if os.name == 'nt':
+    if os.name == 'nt' or sys.platform == 'darwin':
         from library_sync import guarded_file, release_legacy_paper_lock
         for attempt in range(2):
             handle = guarded_file(p, writable=True, create=True, delete_on_close=True)
@@ -177,7 +197,11 @@ def acquire(folder: Path, step: str, worker: str) -> bool:
                     continue
                 return False
             try:
-                stream.write(f"{worker} {dt.datetime.now().isoformat(timespec='seconds')}".encode())
+                payload = f"{worker} {dt.datetime.now().isoformat(timespec='seconds')}".encode()
+                if sys.platform == 'darwin':
+                    from library_progress import process_identity
+                    payload = json.dumps({'schema': 1, 'kind': 'library-sync-step-lock', 'worker': worker, 'owner': process_identity(os.getpid())}).encode('utf-8')
+                stream.write(payload)
                 stream.flush()
                 _windows_locks[p] = (worker, handle)
             except BaseException:
@@ -205,7 +229,7 @@ def acquire(folder: Path, step: str, worker: str) -> bool:
 
 def release(folder: Path, step: str, worker: str) -> None:
     p = lock_path(folder, step)
-    if os.name == 'nt':
+    if os.name == 'nt' or sys.platform == 'darwin':
         entry = _windows_locks.get(p)
         if entry and entry[0] == worker:
             del _windows_locks[p]
@@ -512,7 +536,7 @@ QA_SOURCE_BUDGET = re.compile('(?m)^[ \\t]*(?:#{1,6}[ \\t]*)?(\\[\\d+\\]|【\\d+
 
 def lock_owned(folder: Path, step: str, worker: str) -> bool:
     p = lock_path(folder, step)
-    if os.name == 'nt':
+    if os.name == 'nt' or sys.platform == 'darwin':
         entry = _windows_locks.get(p)
         return bool(entry and entry[0] == worker)
     try:
@@ -1038,17 +1062,19 @@ def main() -> int:
                         L(f'  md: {ck} re-parsed with OCR (broken PDF text layer: sub/sup duplication or symbol-font control characters)')
                     except Exception as e:
                         L(f'!! OCR re-parse failed {ck}, keeping the text-layer version: {e}')
+                body, image_meta = reading_figures(body, md)
                 asset_rel = 'assets' + ('/source_' + sha256(pdf)[:16] if a.fresh_source else '')
                 (folder / asset_rel).mkdir(parents=True, exist_ok=True)
                 img_dir = Path(pre['images']) if pre and pre.get('images') else md.parent / 'images'
                 for img in img_dir.glob('*') if img_dir.is_dir() else []:
                     shutil.copy2(img, folder / asset_rel / img.name)
                 body = re.sub('\\]\\(images/', '](' + asset_rel + '/', body)
+                image_meta['managed_images'] = image_meta['managed_images'].replace('images/', asset_rel + '/')
                 n_cjk = len(CJK.findall(body))
                 if full_name.endswith('_EN.md') and n_cjk > 0.25 * max(1, n_cjk + len(re.findall('[A-Za-z]', body))) and (len(KANA.findall(body)) < 5):
                     full_name = f'{ck}_MD.md'
                     L(f'  md: {ck} body is Chinese -> {full_name} (set language=zh in Zotero to make this explicit)')
-                fm = yaml_block({'citekey': ck, 'zotero_key': key, 'doi': d.get('DOI') or '', 'title': d.get('title') or '', 'source': src_tag, 'source_pdf': pdf.name, 'source_sha256': sha256(pdf), 'generated': dt.date.today().isoformat()})
+                fm = yaml_block({'citekey': ck, 'zotero_key': key, 'doi': d.get('DOI') or '', 'title': d.get('title') or '', 'source': src_tag, 'source_pdf': pdf.name, 'source_sha256': sha256(pdf), 'generated': dt.date.today().isoformat(), **image_meta})
                 body = fix_latex_spacing.fix_text(body)[0]
                 (folder / full_name).write_text(fm + '\n' + body, encoding='utf-8')
                 stats['md'] += 1
@@ -1168,7 +1194,7 @@ def main() -> int:
                 if (folder / f'{ck}_ZH.md').is_file():
                     continue
                 src_text = src.read_text(encoding='utf-8', errors='ignore')
-                _, _, body = front_matter(src_text)
+                source_fm, _, body = front_matter(src_text)
                 be.used_paper.clear()
                 t0 = time.time()
                 try:
@@ -1184,7 +1210,7 @@ def main() -> int:
                         aborted = 'zh'
                         break
                     continue
-                fm = yaml_block({'citekey': ck, 'zotero_key': key, 'doi': d.get('DOI') or '', 'title': d.get('title') or '', 'source': 'translated by ' + '+'.join(sorted(be.used_paper)), 'generated': dt.date.today().isoformat()})
+                fm = yaml_block({'citekey': ck, 'zotero_key': key, 'doi': d.get('DOI') or '', 'title': d.get('title') or '', 'source': 'translated by ' + '+'.join(sorted(be.used_paper)), 'generated': dt.date.today().isoformat(), **{k: source_fm[k] for k in ('image_policy', 'managed_images') if k in source_fm}})
                 if src.read_text(encoding='utf-8', errors='ignore') != src_text:
                     L(f'!! zh {ck}: {full_name} changed while it was being translated; {ck}_ZH.md written from the earlier text, check its quote blocks')
                     stats['zh_source_changed'] += 1

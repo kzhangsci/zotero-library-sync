@@ -1,4 +1,4 @@
-# Library Sync standalone export; LicensePending. See release/BUILD.md.
+# Library Sync standalone export; Original source MIT; bundled distribution AGPL. See release/DISTRIBUTION_LICENSE.md.
 from __future__ import annotations
 import argparse
 from collections import Counter
@@ -169,6 +169,14 @@ def _actual_units(body: str, title: str, errors: list, file: str) -> list[dict]:
                 units.append({'kind': 'orphan' if kind == 'quote' else kind, 'text': paragraph})
             i += 1
     return units
+
+def reading_content(text: str, managed: list[str]) -> str:
+    keep = {_image_key(target) for target in managed}
+    text = IMAGE.sub(lambda m: m[0] if _image_key(m[1].strip('<>')) in keep else '', text)
+    text = WIKI_IMAGE.sub(lambda m: m[0] if _image_key(m[1].split('|')[0]) in keep else '', text)
+    text = re.sub('<img\\b[^>]*>', lambda m: m[0] if any((_image_key(x) in keep for x in _images(m[0]))) else '', text, flags=re.I)
+    text = re.sub('(?m)^> \\[!(?:note|tip|question)\\][^\\n]*(?:\\n>[^\\n]*)*', '', text, flags=re.I)
+    return text
 
 def _images(text: str) -> list[str]:
     return [m[1].strip('<>') for m in IMAGE.finditer(text)] + [m[1].split('|', 1)[0] for m in WIKI_IMAGE.finditer(text)] + [html.unescape(m[1]) for m in HTML_IMAGE.finditer(text)]
@@ -386,7 +394,20 @@ def validate_paper(folder: Path, expected_key: str, expected_pdf: str, require_q
             if 'ZH' in documents:
                 if chinese:
                     _issue(warnings, 'chinese_has_translation', '中文原文无需 ZH；已有历史 ZH 仅检查，不会覆盖或删除。')
-                _alignment(body, documents['ZH'][1], str(fm.get('title', '')), errors, warnings, metrics, documents['ZH'][2])
+                zh_body = documents['ZH'][1]
+                if fm.get('image_policy') == 'manual_figures':
+                    try:
+                        managed = json.loads(fm['managed_images'])
+                        if not isinstance(managed, list) or not all((isinstance(x, str) for x in managed)):
+                            raise ValueError('invalid image list')
+                        if Counter(map(_image_key, managed)) - Counter(map(_image_key, _images(body))):
+                            _issue(errors, 'image_coverage', '原文缺少受管理的公式、表格或保留图片。', file=name)
+                        body, zh_body = (reading_content(body, managed), reading_content(zh_body, managed))
+                        metrics['image_policy'] = 'manual_figures'
+                        _issue(warnings, 'reading_annotations', '个人截图和明确标注的 note/tip/question 批注不参与英中对齐；正文和受管理图片仍严格核验。')
+                    except (KeyError, ValueError, TypeError):
+                        _issue(errors, 'image_policy', '图片策略缺少有效的受管理图片清单。', file=name)
+                _alignment(body, zh_body, str(fm.get('title', '')), errors, warnings, metrics, documents['ZH'][2])
             elif require_translation and (not chinese):
                 _issue(errors, 'translation_missing', '外文论文缺少 ZH 翻译。')
             else:
