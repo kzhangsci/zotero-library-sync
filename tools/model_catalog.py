@@ -1,4 +1,4 @@
-# Library Sync standalone export; LicensePending. See release/BUILD.md.
+# Library Sync standalone export; Original source MIT; bundled distribution AGPL. See release/DISTRIBUTION_LICENSE.md.
 from __future__ import annotations
 import copy
 import re
@@ -15,9 +15,9 @@ MAX_DOCUMENT_BYTES = 192 * 1024
 DOCUMENT_TIMEOUT = (3, 5)
 MAX_FETCH_SECONDS = 8
 MAX_MODELS = 512
-BUNDLED_VERIFIED_AT = '2026-10-26'
+BUNDLED_VERIFIED_AT = '2026-12-01'
 GLM_MODEL_CANDIDATES = ('glm-5.3', 'glm-5.3-flash', 'glm-5.3-flashx', 'glm-5.3-flashx-legal', 'glm-5.2', 'glm-5.1', 'glm-5-turbo', 'glm-5', 'glm-4.7', 'glm-4.7-flash', 'glm-4.7-flashx', 'glm-4.6', 'glm-4.5-air', 'glm-4.5-airx', 'glm-4.5-flash', 'glm-4-flash-250414', 'glm-4-flashx-250414')
-GLM_CODING_CANDIDATES = ('glm-5.3', 'glm-5.3-flash')
+GLM_CODING_CANDIDATES = ('glm-5.4', 'glm-5.3', 'glm-5.3-flash')
 _GLM_ID = re.compile('glm-[a-z0-9][a-z0-9_.-]{0,250}\\Z')
 _EFFORT_ORDER = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
 
@@ -64,6 +64,8 @@ def known_details(provider, model, *, kind='standard'):
         return {}
     if kind == 'coding_plan' and (provider != 'glm' or model not in GLM_CODING_CANDIDATES):
         return {}
+    if provider == 'glm' and model == 'glm-5.4' and (kind == 'coding_plan'):
+        return {'context_window': 1048576, 'max_output_tokens': 131072}
     if provider == 'glm' and model in GLM_MODEL_CANDIDATES[:4]:
         return {'context_window': 1048576, 'max_output_tokens': 131072, 'effort_levels': ['low', 'high', 'max'], 'default_effort': 'max', 'highest_effort': 'max'}
     if provider == 'glm' and model == 'glm-5.2':

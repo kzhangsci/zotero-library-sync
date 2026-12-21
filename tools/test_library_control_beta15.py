@@ -85,6 +85,65 @@ class MixedFailurePauseTests(ControllerFixture):
         self.assertEqual(set(failed), {self.KEY_BAD})
         self.assertTrue(any("验收" in r for r in failed[self.KEY_BAD]["reasons"]))
 
+    def test_unpaused_mixed_batch_registers_only_accepted_and_keeps_actual_failure(self):
+        import library_remedy
+        def run(args, logfile, env, **kwargs):
+            if "--only" in args and self.CK_BAD in args:
+                self.seed_paper(self.KEY_BAD, translation=False)
+                logfile.write_text("completed without translation", encoding="utf-8")
+                return 0
+            return self.run_worker(args, logfile, env, **kwargs)
+        self.worker.side_effect = run
+        _, state = self.execute()
+        self.assertEqual(state["status"], "partial")
+        self.assertEqual({p["key"] for p in state["papers"]}, {self.KEY_OK, self.KEY_PAUSE})
+        self.assertFalse(any(self.CK_BAD in path for path in state["finalize"]["commit_paths"]))
+        _, paper, source = library_remedy._find_paper(self.runs, state["id"], self.KEY_BAD)
+        self.assertEqual(source, state["id"])
+        self.assertEqual(paper["exit_code"], 0)
+        self.assertIn("translation_missing", {e["code"] for e in paper["qa"]["errors"]})
+
+        # Recreate the older controller record before it could finish a mixed batch.
+        import library_resume
+        old = {**state, "status": "blocked", "phase": "qa", "finalize_phase": "snapshot",
+               "papers": [*state["papers"], paper], "needs_action": [], "deferred": []}
+        for field in ("finalize", "published_indexes", "index_backup", "library_commit", "tools_commit"):
+            old.pop(field, None)
+        s.save_json(self.runs / old["id"] / "state.json", old)
+        attempt = "20261126_200000_aabbcc"
+        s.save_json(self.runs / old["id"] / "resume_dispatch.json",
+                    {"run_id": attempt, "source_sha256": s.sha256(self.runs / old["id"] / "state.json")})
+        self.assertTrue(progress.has_mixed_closeout(old))
+        self.git_state.dirty[self.lib] = set()
+        self.git_state.commits.clear()
+        self.worker_calls.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            library_resume.resume_finalize(self.client, old["id"], apply=True, attempt_id=attempt)
+        result = json.loads((self.runs / attempt / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(result["status"], "partial", result.get("error"))
+        self.assertEqual(set(result["requested"]), {self.KEY_OK, self.KEY_PAUSE})
+        self.assertTrue(all("--only" not in args for args, *_ in self.worker_calls))
+        self.assertEqual(self.git_state.commits, [])
+
+    def test_new_failure_during_resume_is_excluded_before_index_publication(self):
+        _, old = self.mixed_pause()
+        attempt = "20261126_205959_aaaa01"
+        s.save_json(self.runs / old["id"] / "resume_dispatch.json", {"run_id": attempt,
+                    "source_sha256": s.sha256(self.runs / old["id"] / "state.json")})
+        def run(args, log, env, **kwargs):
+            if "--only" in args:
+                log.write_text("worker returned without missing translation", encoding="utf-8")
+                return 0
+            return self.run_worker(args, log, env, **kwargs)
+        self.worker.side_effect = run
+        with contextlib.redirect_stdout(io.StringIO()):
+            c.resume_run(self.client, old["id"], apply=True, attempt=attempt)
+        result = json.loads((self.runs / attempt / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(result["status"], "partial", result.get("error"))
+        self.assertEqual([p["key"] for p in result["papers"]], [self.KEY_OK])
+        self.assertEqual(result["finalize_phase"], "finalized")
+        self.assertFalse(any(self.CK_PAUSE in path for path in result["finalize"]["commit_paths"]))
+
     def test_resume_completes_healthy_subset_and_quarantines_failed(self):
         _, state = self.mixed_pause()
         root = self.runs / state["id"]
@@ -117,6 +176,49 @@ class MixedFailurePauseTests(ControllerFixture):
                       "source_sha256": s.sha256(root / "state.json")})
         with self.assertRaisesRegex(RuntimeError, "已提交恢复"):
             c.prepare_resume(self.client, state["id"])
+
+    def test_paused_batch_after_single_closeout_resumes_only_missing_work(self):
+        from library_remedy import remedy
+        (self.lib / "indexes" / "all.md").write_text("old index", encoding="utf-8")
+        _, state = self.mixed_pause()
+        root = self.runs / state["id"]
+        sealed = s.fingerprint([root / name for name in ("state.json", "snapshot.json", "pause_receipt.json")])
+        completed = s.paper_fingerprint(self.results[self.KEY_OK])
+        def render(args, log, env, **kwargs):
+            self.assertEqual(args[:2], ["--steps", "indexes"])
+            return self.run_worker(args, log, env or {}, **kwargs)
+        attempts = ["20261118_103000_a00001", "20261118_103001_a00002"]
+        with patch.object(s, "run_sync", side_effect=render), patch.object(c, "new_attempt", side_effect=attempts):
+            result = remedy(self.client, self.runs, state["id"], self.KEY_OK, "finalize_paper", confirm=True)
+        receipt = self.runs / result["index_run"] / "closeout_state.json"
+        published = json.loads(receipt.read_text(encoding="utf-8"))
+        self.assertEqual(published.pop("before_index"), state["baseline"]["before_index"])
+        s.save_json(receipt, published)  # The installed beta.17 wrote only backup/stage/post-publication hashes.
+        self.worker_calls.clear()
+        with patch.object(s, "validate_completed_paper", side_effect=AssertionError("accepted preview reran QA")):
+            for _ in range(2):
+                preview = c.prepare_resume(self.client, state["id"])
+                self.assertEqual(preview["steps"][self.KEY_OK], [])
+                self.assertEqual(preview["steps"][self.KEY_PAUSE], ["zh"])
+                self.assertIn(self.KEY_BAD, preview["needs_action"])
+                self.assertEqual(preview["baseline"]["before_index"], published["published_indexes"])
+        self.assertFalse((root / "resume_dispatch.json").exists())
+        attempt = "20261118_110005_aaaa12"
+        s.save_json(root / "resume_dispatch.json", {"schema": 1, "run_id": attempt,
+                    "source_sha256": s.sha256(root / "state.json")})
+        self.worker.side_effect = self.run_worker
+        self.intake.reset_mock()
+        with contextlib.redirect_stdout(io.StringIO()):
+            c.resume_run(self.client, state["id"], apply=True, attempt=attempt)
+        child = json.loads((self.runs / attempt / "state.json").read_text(encoding="utf-8"))
+        self.assertTrue(child["workflow_complete"], child.get("error"))
+        calls = [args for args, _, _ in self.worker_calls if "--only" in args]
+        self.assertEqual([(args[args.index("--only")+1], args[args.index("--steps")+1]) for args in calls],
+                         [(self.CK_PAUSE, "zh")])
+        self.assertTrue({"indexes/all.md", "indexes/status.csv"} <= set(self.git_state.commits[0]["paths"]))
+        self.intake.assert_not_called()
+        s.assert_hashes(sealed, "original pause")
+        self.assertEqual(s.paper_fingerprint(self.results[self.KEY_OK]), completed)
 
     def selected_config(self):
         return {"schema": 1,

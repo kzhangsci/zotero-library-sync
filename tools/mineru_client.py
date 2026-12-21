@@ -1,4 +1,4 @@
-# Library Sync standalone export; LicensePending. See release/BUILD.md.
+# Library Sync standalone export; Original source MIT; bundled distribution AGPL. See release/DISTRIBUTION_LICENSE.md.
 from __future__ import annotations
 import argparse
 import io
@@ -46,7 +46,7 @@ def api_json(method: str, path: str, payload: dict | None=None) -> dict:
     status, body = _req(method, API + path, data, {'Authorization': 'Bearer ' + token(), 'Content-Type': 'application/json', 'Accept': '*/*'})
     d = json.loads(body.decode('utf-8'))
     if d.get('code') not in (0, '0', None) or 'data' not in d:
-        raise RuntimeError(f"MinerU API error {path}: code={d.get('code')} msg={d.get('msg')}")
+        raise RuntimeError(f'MinerU API error {path}: code={d.get('code')} msg={d.get('msg')}')
     return d['data']
 
 def strip_annotations(src, dst: Path, from_page: int=0, to_page: int=-1) -> Path:
@@ -83,7 +83,7 @@ def upload_pdf(url: str, pdf: Path, attempts: int=3) -> None:
             raise RuntimeError(f'MinerU upload failed: HTTP {resp.status_code}')
         return
 
-def parse_pdf(pdf: Path, out_dir: Path, lang: str='en', pages: str | None=None, model_version: str='vlm', poll: int=10, max_wait: int=1800, ocr: bool=False) -> Path:
+def parse_pdf(pdf: Path, out_dir: Path, lang: str='en', pages: str | None=None, model_version: str='vlm', poll: int=10, max_wait: int=1800, ocr: bool=False, *, keep_images: bool=True) -> Path:
     pdf = Path(pdf)
     out = Path(out_dir) / pdf.stem
     out.mkdir(parents=True, exist_ok=True)
@@ -110,17 +110,11 @@ def parse_pdf(pdf: Path, out_dir: Path, lang: str='en', pages: str | None=None, 
             zurl = st['full_zip_url']
             break
         if state == 'failed':
-            raise RuntimeError(f"MinerU failed: {st.get('err_msg')}")
+            raise RuntimeError(f'MinerU failed: {st.get('err_msg')}')
         if time.time() - t0 > max_wait:
             raise RuntimeError(f'MinerU timeout after {int(time.time() - t0)}s (batch {batch_id}, state {state})')
         time.sleep(poll)
-    _, blob = _req('GET', zurl, timeout=600)
-    with zipfile.ZipFile(io.BytesIO(blob)) as z:
-        z.extractall(out)
-    md = next(out.rglob('full.md'), None) or next(out.rglob('*.md'), None)
-    if not md:
-        raise RuntimeError('no markdown in MinerU zip')
-    return md
+    return _download_zip(zurl, out, keep_images=keep_images)
 DUP_SIGNATURE = (10, 3)
 
 def has_dup_artifact(md_text: str) -> int:
@@ -142,17 +136,29 @@ MAX_PAGES_PER_FILE = 200
 PARTS_PER_BATCH = 10
 FAST_PAGES = 10
 
-def _download_zip(zurl: str, out: Path) -> Path:
+def _download_zip(zurl: str, out: Path, *, keep_images: bool=True) -> Path:
     _, blob = _req('GET', zurl, timeout=600)
     out.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(io.BytesIO(blob)) as z:
+        if not keep_images:
+            if __package__:
+                from .mineru_images import strip_embeds
+            else:
+                from mineru_images import strip_embeds
+            choices = [name for name in z.namelist() if name.lower().endswith('.md')]
+            if not choices:
+                raise RuntimeError('no markdown in MinerU zip')
+            name = next((n for n in choices if Path(n).name.lower() == 'full.md'), choices[0])
+            md = out / 'full.md'
+            md.write_bytes(strip_embeds(z.read(name).decode('utf-8-sig')).encode('utf-8'))
+            return md
         z.extractall(out)
     md = next(out.rglob('full.md'), None) or next(out.rglob('*.md'), None)
     if not md:
         raise RuntimeError('no markdown in MinerU zip')
     return md
 
-def parse_pdf_parts(pdf: Path, out_dir: Path, lang: str='en', part_pages: int=FAST_PAGES, model_version: str='vlm', poll: int=10, max_wait: int | None=None, ocr: bool=False) -> Path:
+def parse_pdf_parts(pdf: Path, out_dir: Path, lang: str='en', part_pages: int=FAST_PAGES, model_version: str='vlm', poll: int=10, max_wait: int | None=None, ocr: bool=False, *, keep_images: bool=True) -> Path:
     pdf = Path(pdf)
     n = page_count(pdf)
     out = Path(out_dir) / pdf.stem
@@ -191,22 +197,24 @@ def parse_pdf_parts(pdf: Path, out_dir: Path, lang: str='en', part_pages: int=FA
                 break
             failed = [x for x in items if x.get('state') == 'failed']
             if failed:
-                raise RuntimeError(f"MinerU failed: {failed[0].get('err_msg')} (part {failed[0].get('data_id')})")
+                raise RuntimeError(f'MinerU failed: {failed[0].get('err_msg')} (part {failed[0].get('data_id')})')
             if time.time() - t0 > max_wait:
                 raise RuntimeError(f'MinerU timeout after {int(time.time() - t0)}s (batch {batch_id}, states {states})')
             time.sleep(poll)
         by_id.update({x.get('data_id'): x for x in items})
     texts = []
-    (out / 'images').mkdir(parents=True, exist_ok=True)
+    if keep_images:
+        (out / 'images').mkdir(parents=True, exist_ok=True)
     for f in files:
-        md = _download_zip(by_id[f['data_id']]['full_zip_url'], out / ('part_' + f['data_id'][-4:]))
+        md = _download_zip(by_id[f['data_id']]['full_zip_url'], out / ('part_' + f['data_id'][-4:]), keep_images=keep_images)
         t = md.read_text(encoding='utf-8', errors='ignore').strip()
         if texts and t and (not texts[-1].rstrip().endswith(('.', '!', '?', ':', ';', '”', ')', ']', '|', '$'))) and t[0].islower():
             texts[-1] = texts[-1].rstrip() + ' ' + t
         else:
             texts.append(t)
-        for img in (md.parent / 'images').glob('*'):
-            shutil.copy2(img, out / 'images' / img.name)
+        if keep_images:
+            for img in (md.parent / 'images').glob('*'):
+                shutil.copy2(img, out / 'images' / img.name)
     full = out / 'full.md'
     full.write_text('\n\n'.join(texts) + '\n', encoding='utf-8')
     return full

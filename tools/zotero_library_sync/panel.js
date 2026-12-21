@@ -35,6 +35,7 @@ var LibrarySyncPanel = (() => {
       // mounted in their own section, so status-table refreshes never destroy
       // an open diagnosis; remedy results render into the same section.
       this.diagnosis = null; this.remedyBusy = false; this.acronymTitles = [];
+      this.review = null; this.reviewEpoch = 0;
       // Model drafts are separate from the discovery scope: editing them keeps
       // the preview and per-paper selections, only marking the binding stale.
       this.modelDirty = false;
@@ -44,16 +45,14 @@ var LibrarySyncPanel = (() => {
       // request can never overwrite or delete a newer one.
       this.modelCatalogs = new Map(); this.catalogPending = {}; this.catalogInflight = {}; this.catalogTokens = {};
       this.keyEpoch = { glm: 0, deepseek: 0, tongji: 0 };
-      // Sanitized per-plan support metadata from the bridge (zcode-plans-v1).
-      this.zcodePlans = null;
       // Boot lifecycle: sanitized stage labels for the host handshake.
       this.bootStage = "constructed"; this.readySignaled = false;
     }
     el(id) { return this.doc.getElementById(id); }
-    text(id, value) {
+    text(id, value, replaceSelection = false) {
       if (this.closed) return;
       const el = this.el(id), safe = this.client.redact(value);
-      if (el && el.textContent !== safe && !this.hasSelection(el)) el.textContent = safe;
+      if (el && el.textContent !== safe && (replaceSelection || !this.hasSelection(el))) el.textContent = safe;
     }
     hasSelection(el) {
       const selection = this.window.getSelection?.();
@@ -155,14 +154,11 @@ var LibrarySyncPanel = (() => {
       };
       attach("chunk-parallel", ["1", "2"], () => { this.invalidate(); this.update(); }, false);
       for (const phase of ["qc", "zh"]) {
-        attach(phase + "-provider", [{ value: "glm", label: "GLM（默认 Coding Plan）" }, { value: "deepseek", label: "DeepSeek" }, { value: "tongji", label: "同济校内 API（独立 Key）" },
-          { value: "zcode", label: "ZCode 登录（本机 CLI 直连，新版停用）" }], () => this.modelFieldChanged(phase, "provider"));
+        attach(phase + "-provider", [{ value: "glm", label: "GLM（默认 Coding Plan）" }, { value: "deepseek", label: "DeepSeek" }, { value: "tongji", label: "同济校内 API（独立 Key）" }], () => this.modelFieldChanged(phase, "provider"));
         attach(phase + "-model", [], () => this.selectModelOption(phase), true, true);
         attach(phase + "-effort", ["default"], () => this.modelFieldChanged(phase, "effort"));
         attach(phase + "-thinking", ["default", "enabled", "disabled"], () => this.modelFieldChanged(phase, "thinking"));
         attach(phase + "-protocol", ["openai_chat_completions"], () => this.modelFieldChanged(phase, "protocol"));
-        attach(phase + "-plan", [{ value: "coding", label: "Coding Plan · bigmodel 服务商" }, { value: "start", label: "Start Plan · 以本机 CLI 支持为准" }],
-          () => this.modelFieldChanged(phase, "plan"), false);
         attach(phase + "-habit", Bridge.habitPresets().map(p => p.label), () => this.updateHabitNote(phase), false);
         this.updateHabitNote(phase);
       }
@@ -173,8 +169,8 @@ var LibrarySyncPanel = (() => {
         const provider = this.el(phase + "-provider").value.trim().toLowerCase();
         const previous = this.profileProviders[phase];
         if (provider === previous) return;
-        if (["glm", "deepseek", "tongji", "zcode"].includes(provider)) {
-          const oldTemplates = previous ? [Bridge.profileDefaults(previous), Bridge.hydrationDefaults(previous)] : [];
+        if (["glm", "deepseek", "tongji"].includes(provider)) {
+          const oldTemplates = previous && previous !== "zcode" ? [Bridge.profileDefaults(previous), Bridge.hydrationDefaults(previous)] : [];
           const next = Bridge.profileDefaults(provider);
           // A provider without endpoint fields (the zcode login) cannot have
           // user-edited URLs, so switching away adopts the new provider's
@@ -193,13 +189,12 @@ var LibrarySyncPanel = (() => {
             this.el(phase + "-protocol").value = next.protocol ?? "";
             if (next.thinking !== undefined) this.el(phase + "-thinking").value = next.thinking;
           }
-          if (provider === "tongji" || previous === "tongji" || provider === "zcode" || previous === "zcode") {
+          if (provider === "tongji" || previous === "tongji" || noEndpoints) {
             for (const [field, key] of [["effort", "reasoning_effort"], ["max-tokens", "max_tokens"]]) {
               if (untouched(field, key) && next[key] !== undefined) this.el(phase + "-" + field).value = String(next[key]);
             }
           }
           if (provider === "tongji") this.el(phase + "-thinking").value = "default";
-          if (provider === "zcode") this.el(phase + "-plan").value = "coding";
           this.profileProviders[phase] = provider; this.el(phase + "-provider").value = provider;
         }
         this.endpointConfirmed[phase] = false; this.clearModelOptions(phase);
@@ -208,13 +203,8 @@ var LibrarySyncPanel = (() => {
         this.presentBundledCatalog(phase);
         this.text(phase + "-provider-notice", provider === "tongji"
           ? "已选择同济独立 Key；未改动的地址和模板参数已调整，thinking 固定为 default。请填写校内模型 ID，reasoning_effort 控制思考；手工地址及参数已保留，草稿尚未保存。"
-          : provider === "zcode"
-          ? this.zcodePlanNotice(phase, "coding")
           : "切换服务商仅更新未改动的默认地址；已保留模型及手工参数。请核对 Key 来源、API 地址与模型；可展开高级参数并恢复默认值。");
         if (provider !== previous) this.autoLoadCatalog(phase);
-      }
-      if (field === "plan") {
-        this.text(phase + "-provider-notice", this.zcodePlanNotice(phase, this.el(phase + "-plan").value === "start" ? "start" : "coding"));
       }
       if (["model", "thinking", "effort"].includes(field)) this.updateEffortOptions(phase);
       if (["base-url", "models-url", "protocol"].includes(field)) {
@@ -226,26 +216,24 @@ var LibrarySyncPanel = (() => {
     }
     applyProviderDefaults(phase) {
       const provider = this.el(phase + "-provider").value.trim().toLowerCase();
-      if (!["glm", "deepseek", "tongji", "zcode"].includes(provider)) {
-        this.text(phase + "-effort-notice", "Provider / Key 来源请填 glm、deepseek、tongji 或 zcode；API 地址可另行自填。");
+      if (!["glm", "deepseek", "tongji"].includes(provider)) {
+        this.text(phase + "-effort-notice", "Provider / Key 来源请填 glm、deepseek 或 tongji；API 地址可另行自填。");
         this.configDirty = true; this.markModelDirty(); this.update(); return;
       }
       this.el(phase + "-provider").value = provider;
       const defaults = Bridge.profileDefaults(provider);
-      for (const [field, key] of [["base-url", "base_url"], ["models-url", "models_url"], ["protocol", "protocol"], ["thinking", "thinking"], ["effort", "reasoning_effort"], ["timeout", "timeout"], ["max-tokens", "max_tokens"], ["plan", "plan"]]) {
-        if (key === "plan" && provider !== "zcode") continue;
+      for (const [field, key] of [["base-url", "base_url"], ["models-url", "models_url"], ["protocol", "protocol"], ["thinking", "thinking"], ["effort", "reasoning_effort"], ["timeout", "timeout"], ["max-tokens", "max_tokens"]]) {
         this.el(phase + "-" + field).value = defaults[key] ?? "";
       }
       this.el(phase + "-extra-body").value = "{}"; this.endpointConfirmed[phase] = false;
       this.clearModelOptions(phase); this.updateEffortOptions(phase);
       delete this.testStates[phase]; this.text(phase + "-test-state", "默认参数已恢复，尚未测试。");
-      this.text(phase + "-provider-notice", "已将地址、协议、thinking、effort、超时、输出长度及附加参数恢复为插件初始值（用户偏好默认：thinking 开启、effort=high；同济 thinking 固定 default、由 effort 表达；ZCode 订阅仍显式选择）。这不是服务端默认值；模型 ID 保留，草稿尚未保存，请核对后保存。");
+      this.text(phase + "-provider-notice", "已将地址、协议、thinking、effort、超时、输出长度及附加参数恢复为插件初始值（用户偏好默认：thinking 开启、effort=high；同济 thinking 固定 default、由 effort 表达）。这不是服务端默认值；模型 ID 保留，草稿尚未保存，请核对后保存。");
       this.configDirty = true; this.markModelDirty(); this.update();
     }
     modelContext(phase) {
       const provider = this.el(phase + "-provider").value.trim().toLowerCase();
       return { provider, model: this.el(phase + "-model").value.trim(),
-        ...(provider === "zcode" ? { plan: this.el(phase + "-plan").value === "start" ? "start" : "coding" } : {}),
         base_url: this.el(phase + "-base-url").value.trim().replace(/\/+$/, ""), models_url: this.el(phase + "-models-url").value.trim(),
         protocol: this.el(phase + "-protocol").value, endpoint_confirmed: this.endpointConfirmed[phase],
         thinking: this.el(phase + "-thinking").value, reasoning_effort: this.el(phase + "-effort").value };
@@ -373,99 +361,16 @@ var LibrarySyncPanel = (() => {
       }
       this.modelCatalogs.set(identity, { choices, at: Date.now() });
     }
-    readZcodePlans(value) {
-      // Sanitized per-plan support metadata from the bridge; bounded strings only.
-      if (!objectLike(value)) return null;
-      const result = {};
-      for (const plan of ["coding", "start"]) {
-        const row = objectLike(value[plan]) ? value[plan] : {};
-        result[plan] = {
-          supported: row.supported === true,
-          reason: typeof row.reason === "string" ? row.reason.slice(0, 200) : "",
-          providerId: typeof row.provider_id === "string" ? row.provider_id.slice(0, 64) : "",
-          models: Array.isArray(row.models) ? row.models.filter(m => typeof m === "string" && m.length <= 128).slice(0, 64) : []
-        };
-      }
-      return result;
-    }
-    zcodePlanNotice(phase, plan) {
-      if (!this.capabilities.includes("zcode-plans-v1")) {
-        return "已选择 ZCode 登录：本机 bridge 是旧版（beta.13 及更早），其 ZCode 调用会复制本机完整凭据，beta.14 起已停用——测试、列表与保存均禁用，不再发送旧版请求。请更新本机 bridge 后重新连接，或先将该角色改选 API Key 服务商；已保存的 ZCode 配置仍显示于此、不会被改写。";
-      }
-      if (plan === "start") {
-        const info = this.zcodePlans?.start;
-        if (info?.supported === true) {
-          return "已选 ZCode 登录 · Start Plan：走本机 CLI 的 Start Plan 服务商（zcode.z.ai 计划端点）。模型按本机实际清单列出（" +
-            (info.models.length ? info.models.join(" / ") : "未提供") + "），不代表其它订阅权限；请测试连接确认。";
-        }
-        return "ZCode 登录 · Start Plan 在本机不可用：" + this.zcodeReasonText("start") +
-          "。测试、列表与保存已禁用：不会改走 Coding Plan，也不会另发私有 OAuth 请求；请改选 API Key 服务商。";
-      }
-      const info = this.zcodePlans?.coding;
-      if (info?.supported === true) {
-        return "已选 ZCode 登录 · Coding Plan：显式走本机 CLI 的 bigmodel Coding Plan 服务商（open.bigmodel.cn/api/anthropic），不是自动路由。模型可选 " +
-          (info?.models.length ? info.models.join(" / ") : "glm-5.3 / glm-5.3-flash") +
-          "，推理档 default / low / high / max；每次调用启动无头 ZCode 进程，速度慢于直连 API，请保持 ZCode 已登录，测试连接可验证订阅可用性。";
-      }
-      const listed = info?.models.length ? "本机 CLI 配置提及模型 " + info.models.join(" / ") + "（仅显示，不代表可用）。" : "";
-      return "ZCode 登录 · Coding Plan 在本机不可用：" + this.zcodeReasonText("coding") +
-        "。测试、列表与保存已禁用，不会改走其它订阅或计费服务商。" + listed +
-        "已保存的 ZCode 配置仍显示于此、不会被改写；请改选 API Key 服务商（GLM / DeepSeek / 同济）。";
-    }
-    zcodeReasonText(plan) {
-      // Fixed reason-code explanations only; unknown backend codes collapse
-      // into a generic sentence instead of echoing arbitrary text.
-      const fixed = {
-        login_route_unavailable: "本插件未实现安全的本机登录直连（不复制本机 ZCode 凭据、不启动无头 CLI 进程，安装版 CLI 也没有无头按模型调用入口）",
-        start_route_not_implemented: "本插件没有可调用的 Start Plan 路由",
-        cli_executable_unavailable: "未找到已安装的 zcode CLI 可执行文件",
-        cli_config_unreadable: "无法读取本机 zcode CLI 配置",
-        provider_absent: "本机 CLI 配置中没有 bigmodel 服务商",
-        provider_config_unsupported: "本机 CLI 的 bigmodel 服务商不是官方登录托管的 Coding Plan 配置（端点或鉴权方式不符）",
-        provider_models_unreadable: "本机 CLI 服务商的模型信息不可读",
-        cli_adapter_unavailable: "随插件发布的运行时不包含 CLI 适配器"
-      };
-      const reason = this.zcodePlans?.[plan]?.reason;
-      return reason && fixed[reason] ? fixed[reason] : "该订阅在本机不可用";
-    }
-    zcodeUnsupportedReason(phase) {
-      if (this.el(phase + "-provider").value.trim().toLowerCase() !== "zcode") return "";
-      if (!this.capabilities.includes("zcode-plans-v1")) {
-        // beta.14 security decision: fail closed against the beta.13 route,
-        // which copied this machine's full ZCode credentials into every
-        // request. Never send legacy zcode requests; the draft stays visible
-        // and editable so the user can migrate to an API-key provider.
-        return "ZCode 登录已停用：本机 bridge 是旧版（beta.13 及更早），其 ZCode 调用会复制本机完整凭据，beta.14 起不再发送此类请求；请更新本机 bridge 后重新连接，或先将该角色改选 API Key 服务商再保存。";
-      }
-      const plan = this.el(phase + "-plan").value === "start" ? "start" : "coding";
-      if (this.zcodePlans?.[plan]?.supported === true) return "";
-      return "ZCode 登录（" + (plan === "start" ? "Start Plan" : "Coding Plan") + "）在本机不可用：" +
-        this.zcodeReasonText(plan) + "；请改选 API Key 服务商";
+    retiredRoleReason(phase) {
+      const provider = this.el(phase + "-provider").value.trim().toLowerCase();
+      return provider === "zcode" || (!provider && this.savedConfig?.[phase]?.provider === "zcode")
+        ? "该角色原用的 ZCode 登录已移除，请选择 API 服务商并保存。" : "";
     }
     savedZcodeReason(value = null) {
-      // Fail closed for REQUIRED SAVED zcode roles: the saved login flag is
-      // display-only, never an executable route — on the old bridge the
-      // legacy request would reach the retired beta.13 login route, on the
-      // new bridge every zcode route is unavailable. This reads the SAVED
-      // profile (value or savedConfig), not the unsaved dropdown draft, and
-      // honors translate=false: an unused zh zcode route must not block the
-      // QC-only path.
       const config = value ? value.config : this.savedConfig;
-      if (!config) return "";
-      for (const role of ["qc", ...(this.el("translate").checked ? ["zh"] : [])]) {
-        const profile = config[role];
-        if (profile?.provider !== "zcode") continue;
-        const label = role === "qc" ? "QC" : "翻译";
-        if (!this.capabilities.includes("zcode-plans-v1")) {
-          return "已保存的" + label + "角色使用 ZCode 登录，本机 bridge 是旧版，该调用路由不可用；" +
-            "请更新本机 bridge 后重新连接，或先将该角色改选 API Key 服务商保存。";
-        }
-        const plan = profile.plan === "start" ? "start" : "coding";
-        if (this.zcodePlans?.[plan]?.supported === true) continue;
-        return "已保存的" + label + "角色使用 ZCode 登录（" + (plan === "start" ? "Start Plan" : "Coding Plan") +
-          "），该调用路由在本机不可用：" + this.zcodeReasonText(plan) + "；请将该角色改选 API Key 服务商保存。";
-      }
-      return "";
+      const roles = this.el("translate").checked ? ["qc", "zh"] : ["qc"];
+      const role = roles.find(role => config?.[role]?.provider === "zcode");
+      return role ? (role === "qc" ? "英文质检" : "中文翻译") + "仍使用已移除的 ZCode 登录，请在设置中改选服务商并保存。" : "";
     }
     presentBundledCatalog(phase) {
       // Offline snapshot seed for recognized default endpoints. Never cached in
@@ -496,8 +401,8 @@ var LibrarySyncPanel = (() => {
       if (!this.capabilities.includes("model-profiles-v2")) return;
       const context = this.modelContext(phase);
       if (context.provider === "tongji" && !this.capabilities.includes("tongji-api-v1")) return;
-      if (!["glm_standard", "glm_coding_plan", "deepseek", "tongji", "zcode"].includes(Bridge.endpointKind(context))) return;
-      const unsupported = this.zcodeUnsupportedReason(phase);
+      if (!["glm_standard", "glm_coding_plan", "deepseek", "tongji"].includes(Bridge.endpointKind(context))) return;
+      const unsupported = this.retiredRoleReason(phase);
       if (unsupported) return;
       const options = this.modelOptions[phase];
       if (options?.provider === context.provider && options.endpoint === Bridge.endpointSignature(context)
@@ -513,24 +418,19 @@ var LibrarySyncPanel = (() => {
         if (this.busy || this.pending) return;
         if (!this.connected || this.pathsDirty) throw new Bridge.SafeError("CONNECT", "请先连接 bridge。");
         if (!this.capabilities.includes("model-profiles-v2")) throw new Bridge.SafeError("CAPABILITY", "请更新空闲的 bridge 后重新连接，新模型参数不能发送给旧服务。");
-        const unsupportedPlan = this.zcodeUnsupportedReason(phase);
+        const unsupportedPlan = this.retiredRoleReason(phase);
         if (unsupportedPlan) throw new Bridge.SafeError("CAPABILITY", unsupportedPlan);
         let model = Bridge.profile(this.readModel(phase), true);
         if (model.provider === "tongji" && !this.capabilities.includes("tongji-api-v1")) throw new Bridge.SafeError("CAPABILITY", "本机服务尚不支持同济 API，请更新 bridge 后重新连接；尚未发送请求。");
-        if (model.provider === "zcode") {
-          // No key exists for the local login; only its presence is checked.
-          if (this.credentials.zcode !== true) throw new Bridge.SafeError("CONFIG", "本机 ZCode 尚未登录 GLM；请打开 ZCode 登录后重试，或改用 API Key 服务商。");
-        } else {
-          const docsOnly = Bridge.publicModelDocs(model);
-          // Official GLM documentation fetching is credential-free. Listings for
-          // any other endpoint follow the existing endpoint confirmation.
-          if (!docsOnly) model = this.confirmEndpoint(phase, model);
-          if (!this.credentials[model.provider] && !docsOnly) throw new Bridge.SafeError("CONFIG", "请先保存所选 provider 的密钥。");
-          const typed = this.el(model.provider + "-key").value;
-          if (typed && typed !== this.loadedKeys[model.provider]) {
-            // A draft key must not be presented as the saved account: save first.
-            throw new Bridge.SafeError("CONFIG", "该服务商 Key 已修改但尚未保存；请先保存 Key 再获取模型目录，目录不代表未保存的草稿凭据。");
-          }
+        const docsOnly = Bridge.publicModelDocs(model);
+        // Official GLM documentation fetching is credential-free. Listings for
+        // any other endpoint follow the existing endpoint confirmation.
+        if (!docsOnly) model = this.confirmEndpoint(phase, model);
+        if (!this.credentials[model.provider] && !docsOnly) throw new Bridge.SafeError("CONFIG", "请先保存所选 provider 的密钥。");
+        const typed = this.el(model.provider + "-key").value;
+        if (typed && typed !== this.loadedKeys[model.provider]) {
+          // A draft key must not be presented as the saved account: save first.
+          throw new Bridge.SafeError("CONFIG", "该服务商 Key 已修改但尚未保存；请先保存 Key 再获取模型目录，目录不代表未保存的草稿凭据。");
         }
         const identity = this.catalogIdentity(phase);
         const pending = this.catalogPending[phase];
@@ -600,19 +500,16 @@ var LibrarySyncPanel = (() => {
       if (this.catalogIdentity(phase) !== record.identity) {
         this.message("Key 或配置已改变，本次目录响应未应用。"); return;
       }
-      if (choices.cache === "stale") {
-        // The bridge kept its last trusted list after a failed refresh.
-        this.presentModelChoices(phase, choices, "stale");
-        this.message("本次目录刷新失败，已显示上次候选（缓存，非实时）；可重试或手填模型 ID。", true);
-        return;
-      }
-      if (choices.endpoint_kind && choices.endpoint_kind !== Bridge.catalogEndpointKind(current)) {
+      const kind = Bridge.catalogEndpointKind(current);
+      if ((choices.endpoint_kind && choices.endpoint_kind !== kind) ||
+          (kind === "coding_plan" && choices.endpoint_kind !== kind)) {
         this.clearModelOptions(phase);
-        this.message("模型列表端点类型与当前 API 地址不符，列表未应用；请重新获取或手填。", true); return;
+        this.message("后台返回的目录与当前端点不匹配；请更新空闲后台并重新获取。", true); return;
       }
-      if (Bridge.endpointKind(current) === "glm_coding_plan") {
-        const models = choices.models.filter(id => ["glm-5.3", "glm-5.3-flash"].includes(id));
-        choices = { ...choices, models, details: Object.fromEntries(models.filter(id => Object.hasOwn(choices.details, id)).map(id => [id, choices.details[id]])) };
+      if (choices.cache === "stale") {
+        this.presentModelChoices(phase, choices, "stale");
+        this.message("本次刷新失败，已显示上次候选。可重试或手填模型 ID。", true);
+        return;
       }
       // A bridge cache hit must not renew the panel-side TTL: repeated hits
       // can never extend a stale entry's lifetime.
@@ -681,19 +578,36 @@ var LibrarySyncPanel = (() => {
       this.listen("resume-finalize", "click", () => this.runAction("resume-finalize"));
       this.listen("recover-pause", "click", () => this.runAction("recover-pause"));
       this.listen("diagnosis-close", "click", () => this.closeDiagnosis());
+      this.listen("review-open", "click", () => this.loadReview(null, 0));
+      this.listen("review-version", "change", () => this.loadReview(Number(this.el("review-version").value), 0));
+      this.listen("review-range", "click", () => this.loadReview(this.review?.revision, Number(this.el("review-start").value)));
+      this.listen("review-send", "click", () => this.sendReview());
+      this.listen("review-apply", "click", () => this.remedyAction("publish_review", {label: "采用审阅候选"}));
       this.listen("status-rows", "click", event => {
         for (let node = event.target; node && node !== this.el("status-rows"); node = node.parentNode) {
           if (node.diagnosisKey) return this.showDiagnosis(node.diagnosisKey);
         }
       });
-      this.listen("diagnosis-remedies", "click", event => {
-        for (let node = event.target; node && node !== this.el("diagnosis-remedies"); node = node.parentNode) {
-          if (node.remedyAction) return this.remedyAction(node.remedyAction, node.remedyMeta || {});
-        }
-      });
+      for (const area of ["diagnosis-primary", "diagnosis-remedies"]) {
+        this.listen(area, "click", event => {
+          for (let node = event.target; node && node !== this.el(area); node = node.parentNode) {
+            if (node.remedyAction) return this.remedyAction(node.remedyAction, node.remedyMeta || {});
+          }
+        });
+      }
       this.listen("acronym-save", "click", () => this.saveAcronym());
       this.listen("preview-rows", "change", event => this.changeSelection(event.target));
+      this.listen("preview-rows", "click", event => {
+        for (let node = event.target; node && node !== this.el("preview-rows"); node = node.parentNode) {
+          if (node.openItemKey) return this.openItem(node.openItemKey);
+          if (node.diagnosisKey && node.diagnosisRun) {
+            this.showPage("task");
+            return this.showDiagnosis(node.diagnosisKey, node.diagnosisRun);
+          }
+        }
+      });
       this.listen("connect", "click", () => this.connect(true));
+      this.listen("restart-backend", "click", () => this.restartBackend());
       this.listen("save-paths", "click", () => this.savePaths());
       this.listen("select-items", "click", () => this.captureSelection());
       this.listen("discover", "click", () => this.previewScope([]));
@@ -768,8 +682,8 @@ var LibrarySyncPanel = (() => {
       // machine or failed login can never hold the window past the host's
       // bounded ready timeout.
       this.signalReady();
-      // Initial open is read-only. Only the explicit connect button can launch a service.
-      await this.connect(false);
+      // Reuse the authenticated bridge, or start its singleton after the panel is ready.
+      await this.connect(true);
       if (!this.closed) this.timer = this.window.setInterval(() => { void this.tick(); }, 3000);
     }
     signalReady() {
@@ -828,13 +742,14 @@ var LibrarySyncPanel = (() => {
       const refreshPreviewReason = this.el("refresh-source").checked ? refreshReason : "";
       const scopeReason = lockReason || readyReason || (!this.statusKnown ? "当前状态读取未成功，请刷新状态" : "") || activeReason;
       this.disable("connect", this.busy ? "正在处理操作" : this.pathsDirty ? "请先保存修改后的路径" : "");
+      this.disable('restart-backend', this.restartReason());
       this.disable("save-paths", lockReason);
       this.disable("select-items", lockReason);
       this.disable("reload-config", lockReason || connectionReason);
       for (const [id, capability] of [["save-config", "model-profiles-v2"], ["save-keys", "keys-v1"], ["save-mineru", "mineru-v1"]]) {
         this.disable(id, lockReason || connectionReason ||
           (id !== "save-config" ? activeReason : "") ||
-          (id === "save-config" && (this.zcodeUnsupportedReason("qc") || this.zcodeUnsupportedReason("zh")) ? "所选 ZCode 登录本机不可用，不能保存无法执行的配置；请将该角色改选 API Key 服务商" : "") ||
+          (id === "save-config" && (this.retiredRoleReason("qc") || this.retiredRoleReason("zh")) ? "请先为旧版登录角色选择 API 服务商" : "") ||
           (id !== "save-mineru" && this.tongjiSupportReason(id === "save-keys") || "") ||
           (!this.capabilities.includes(capability) ? "本机服务不支持此设置，请更新服务" : ""));
       }
@@ -850,13 +765,9 @@ var LibrarySyncPanel = (() => {
         (!this.statusKnown ? "当前状态读取未成功，请刷新状态" : "") ||
         (!this.preview ? "请先完成预演" : !count ? "请至少勾选一篇文献" : ""));
       for (const phase of ["qc", "zh"]) {
-        const planCapable = this.capabilities.includes("zcode-plans-v1");
-        const isZcode = this.el(phase + "-provider").value.trim().toLowerCase() === "zcode";
-        this.el(phase + "-plan-row").hidden = !isZcode || !planCapable;
-        this.disable(phase + "-plan", lockReason || (isZcode && !planCapable ? "本机 bridge 不支持订阅选择；旧版 ZCode 调用已停用，请更新 bridge 或改选 API Key 服务商" : ""));
         for (const action of ["test", "models"]) this.disable(phase + "-" + action,
           lockReason || connectionReason || activeReason ||
-          this.zcodeUnsupportedReason(phase) ||
+          this.retiredRoleReason(phase) ||
           (this.el(phase + "-provider").value === "tongji" && !this.capabilities.includes("tongji-api-v1") ? "本机服务尚不支持同济 API，请更新 bridge 后重新连接" : "") ||
           (!this.credentials[this.el(phase + "-provider").value] && !(action === "models" && Bridge.publicModelDocs(this.modelContext(phase))) ? "请先保存所选服务商的 Key" : "") ||
           (!this.capabilities.includes("model-profiles-v2") || action === "test" && !this.capabilities.includes("model-test-role-v1") ? "本机服务不支持此模型操作，请更新" : ""));
@@ -865,7 +776,7 @@ var LibrarySyncPanel = (() => {
           (!Bridge.modelMaximum(this.modelContext(phase), this.modelOptions[phase]) ? "尚未核实该模型 / 端点的最高参数，请按文档手填。" : ""));
       }
       for (const id of ["repo", "pythonw", "workers", "chunk-parallel", "limit", "translate", "glm-key", "deepseek-key", "tongji-key", "mineru-key",
-        ...["qc", "zh"].flatMap(p => ["provider", "model", "effort", "thinking", "protocol", "base-url", "models-url", "extra-body", "timeout", "max-tokens", "defaults", "habit", "plan"].map(f => p + "-" + f))]) {
+        ...["qc", "zh"].flatMap(p => ["provider", "model", "effort", "thinking", "protocol", "base-url", "models-url", "extra-body", "timeout", "max-tokens", "defaults", "habit"].map(f => p + "-" + f))]) {
         this.disable(id, lockReason);
       }
       for (const phase of ["qc", "zh"]) this.disable(phase + "-apply-habit", this.habitReason());
@@ -909,12 +820,36 @@ var LibrarySyncPanel = (() => {
       try { await fn(); } catch (e) { if (!this.closed) this.error(e); }
       finally { this.busy = false; this.update(); }
     }
+    restartReason() {
+      if (this.busy || this.pending || this.remedyBusy || Object.keys(this.catalogPending).length) return '请等待后台操作完成';
+      if (!this.connected || !this.statusKnown || this.pathsDirty) return '请先连接并核实当前后台';
+      if (this.active) return '任务运行中不能重启后台';
+      if (typeof this.host.restartBackend !== 'function') return '当前宿主不支持后台升级，请更新 XPI';
+      return '';
+    }
+    async restartBackend() {
+      const reason = this.restartReason();
+      if (reason) { this.message(reason, true); return; }
+      let replaced = false;
+      await this.action(async () => {
+        const status = await this.client.getStatus();
+        if (status.active) throw new Bridge.SafeError('RESTART', '任务正在运行，未重启');
+        const pid = status.backend?.pid || this.client.session?.pid;
+        this.message('正在核验并更新空闲后台；旧版未完成的列表查询/连接测试可能取消…');
+        await this.host.restartBackend(pid);
+        this.epoch++; this.client.close(); this.client = this.host.createClient();
+        this.connected = false; this.statusKnown = false; this.capabilities = [];
+        if (this.preview) this.invalidate(); // Preview tokens belonged to the old service.
+        replaced = true;
+      });
+      if (replaced && !this.closed) await this.connect(true);
+    }
     async connect(launch) {
       return this.action(async () => {
         if (this.pathsDirty) throw new Bridge.SafeError("PATH", "请先保存修改后的路径。");
         if (!this.el("repo").value.trim() || !this.el("pythonw").value.trim()) {
           this.el("paths-details").open = true;
-          throw new Bridge.SafeError("PATH", "尚未找到后台程序。XPI 只安装界面；已有用户请填写原程序目录和 pythonw.exe，新用户先安装 Windows 后台包。填写后点击“保存路径”，再连接。");
+          throw new Bridge.SafeError("PATH", "尚未找到后台程序。XPI 只安装界面；已有用户请填写原程序目录和 Python 执行文件，新用户先安装对应系统的后台包。填写后点击“保存路径”，再连接。");
         }
         const keepDraft = this.configDirty;
         this.connected = false; this.statusKnown = false; this.configured = false; this.credentialsVerified = false;
@@ -1146,6 +1081,10 @@ var LibrarySyncPanel = (() => {
       if (this.closed || epoch !== this.epoch) return;
       this.active = status.active; this.statusKnown = true; this.currentStatus = status;
       if (Array.isArray(status.capabilities)) this.capabilities = status.capabilities;
+      const backend = status.backend;
+      const current = this.capabilities.includes('diagnosis-v1') && this.capabilities.includes('paper-recovery-v1');
+      this.text('backend-status', `插件 ${Bridge.VERSION} · 后台 ${backend?.version || '旧版（未报告版本）'}` +
+        (backend?.disk_changed ? ' · 程序文件已更新，请重启空闲后台' : !current ? ' · 缺少诊断/恢复能力，请更新程序后重启空闲后台' : ' · 诊断与单篇恢复已就绪'));
       this.text("connection", "已连接 127.0.0.1");
       const view = status.view;
       if (this.pauseRun && (view?.id !== this.pauseRun || view?.status === "paused" || view?.terminal === true)) this.pauseRun = null;
@@ -1192,6 +1131,15 @@ var LibrarySyncPanel = (() => {
             : `任务需要处理：${v.status_text || v.status}。具体原因和受影响文件见任务报告。`);
         }
         if (history) notices.unshift("正在查看历史任务；当前后台运行状态仍独立检查。");
+        if (["failed", "partial", "blocked", "attention"].includes(v.status)) {
+          const failed = (v.papers || []).filter(p => !p.accepted && ["attention", "failed", "blocked"].includes(p.phase));
+          if (failed.length) {
+            notices.unshift("请先查看 " + failed.map(p => p.citekey || p.key).slice(0, 4).join("、") +
+              (failed.length > 4 ? " 等 " + failed.length + " 篇" : "") + " 的详情。已通过 " + Number(v.accepted || 0) + " 篇。");
+          } else if (v.total > 0 && v.accepted === v.total && v.can_resume_finalize) {
+            notices.unshift("本批文献已全部通过内容验收，请点击“仅重试收尾”继续登记与索引。");
+          }
+        }
         this.text("task-notice", notices.join("\n"));
         const profiles = ["qc", "zh"].map(role => {
           const p = v.model_config?.[role];
@@ -1233,7 +1181,9 @@ var LibrarySyncPanel = (() => {
       const scroll = target.parentNode?.parentNode;
       const top = scroll?.scrollTop, left = scroll?.scrollLeft;
       target.replaceChildren();
-      for (const p of papers) {
+      const rows = [...papers].sort((a, b) => Number(["failed", "attention", "blocked"].includes(b.phase))
+        - Number(["failed", "attention", "blocked"].includes(a.phase)));
+      for (const p of rows) {
         const tr = this.doc.createElementNS(htmlNS, "tr");
         for (const value of [p.citekey || p.key, p.title, p.phase_label || p.phase,
           duration(p.phase_elapsed_seconds ?? p.elapsed_seconds),
@@ -1257,10 +1207,13 @@ var LibrarySyncPanel = (() => {
     }
     closeDiagnosis() {
       if (this.closed) return;
+      this.clearReview();
       this.diagnosis = null;
       this.el("diagnosis-section").hidden = true;
       this.text("diagnosis-text", "尚未选择文献。");
       this.el("diagnosis-remedies").replaceChildren();
+      this.el("diagnosis-primary").replaceChildren();
+      this.text("diagnosis-history", "");
       this.text("diagnosis-result", "");
     }
     diagnosisReason() {
@@ -1278,15 +1231,28 @@ var LibrarySyncPanel = (() => {
         const result = await this.client.operation(id);
         if (result.status !== "running") return result;
         if (Date.now() - started > timeoutMs) throw new Bridge.SafeError("OPERATION", `${label}超时；后台可能仍在执行，请稍后刷新诊断。`);
+        if (label === '处置执行') this.text('diagnosis-result', `处置仍在后台执行，已等待 ${duration((Date.now()-started)/1000)}。关闭面板不会终止后台；可稍后重新打开详情查看结果，请勿重复提交。`);
         await new Promise(resolve => this.window.setTimeout(resolve, 1500));
       }
       throw new Bridge.SafeError("CLOSED", "面板已关闭。");
     }
-    showDiagnosis(key) {
+    showDiagnosis(key, requestedRun = null) {
       if (this.closed) return;
       const reason = this.diagnosisReason();
-      if (reason) { this.message(reason, true); return; }
-      const runId = this.displayedStatus?.view?.id;
+      if (reason) {
+        this.message(reason, true);
+        if (this.connected && !this.capabilities.includes('diagnosis-v1')) {
+          const row = this.displayedStatus?.view?.papers?.find(p => p.key === key);
+          this.text('diagnosis-text', `${row?.citekey || key}\n${row?.note || '后台尚不支持详细诊断'}\n请使用上方“更新 / 重启空闲后台”，连接新版服务后再查看处置选项。\n${this.reportHint(this.displayedStatus?.view?.report || '')}`);
+          this.el('diagnosis-remedies').replaceChildren();
+          this.el('diagnosis-primary').replaceChildren();
+          this.text('diagnosis-history', '');
+          this.el('diagnosis-section').hidden = false;
+          this.el('diagnosis-section').scrollIntoView({block:'start'});
+        }
+        return;
+      }
+      const runId = requestedRun || this.displayedStatus?.view?.id;
       if (!runId || !Bridge.RUN_ID.test(runId)) { this.message("尚未选定可诊断的任务。", true); return; }
       return this.action(async () => {
         const value = await this.client.diagnosis(runId, key);
@@ -1294,87 +1260,275 @@ var LibrarySyncPanel = (() => {
         this.diagnosis = value;
         this.renderDiagnosis();
         this.el("diagnosis-section").hidden = false;
+        this.el('diagnosis-section').scrollIntoView({block:'start'});
         this.el("diagnosis-title").focus({ preventScroll: true });
       });
     }
     renderDiagnosis() {
       const value = this.diagnosis;
       if (!value) return;
-      const lines = [`文献 ${value.citekey || value.key}（${value.key}）· ${
-        value.accepted ? "已验收" : "未验收"}${
-        value.exit_code !== undefined && value.exit_code !== null ? ` · 退出码 ${value.exit_code}` : ""}`];
+      this.clearReview();
+      const canReview = this.capabilities.includes("paper-review-v1") &&
+        (value.can_review ?? ["EN", "ZH"].every(kind => value.artifacts?.files?.includes(kind)));
+      const review = this.el("review-open");
+      review.hidden = !canReview;
+      review.className = value.next_action === "review" ? "primary" : "";
+      const lines = [`${value.citekey || value.key}（${value.key}）· ${value.content_status || (value.accepted ? "已验收" : "需要处理")}`];
+      if (value.sync_status) lines.push("登记状态：" + value.sync_status);
+      const latest = value.latest_attempt || {};
+      const outcome = latest.result || {};
+      if (latest.error || outcome.message) lines.push("最近处置：" + (latest.error || outcome.message));
+      const historical = [`任务 ${value.run_id} · 阶段 ${value.phase || "未知"} · 退出码 ${value.exit_code ?? "未记录"}`];
+      const issues = value.evidence || [];
+      const listed = new Set(issues.map(i => i.code + "/" + i.message));
+      const showIssues = (rows, label, total) => {
+        if (!rows.length) return;
+        lines.push("", label + (total > rows.length ? `（共 ${total} 条，显示前 ${rows.length} 条）` : ""));
+        for (const i of rows) {
+          lines.push(`[${i.code}] ${i.message}${i.unit ? "（单元 " + i.unit + "）" : ""}`);
+          if (i.path) lines.push(i.path);
+          for (const sn of i.snippets || []) lines.push(`${sn.label} · ${sn.path} · 第 ${sn.line} 行\n${sn.text}`);
+          if (i.location_note) lines.push(i.location_note);
+        }
+      };
       for (const row of value.classification || []) {
-        lines.push(`原因分类：${row.label}`);
-        for (const item of (row.evidence || []).slice(0, 6)) {
-          lines.push(`  - ${item.code ? "[" + item.code + "] " : ""}${item.message}` +
-            (item.file ? `（文件 ${item.file}${item.unit !== undefined ? "，单元 " + item.unit : ""}）` : ""));
+        lines.push("原因：" + row.label);
+        for (const e of (row.evidence || []).slice(0, 6)) {
+          if (!listed.has(e.code + "/" + e.message)) lines.push(`[${e.code}] ${e.message}${e.file ? " · " + e.file : ""}`);
         }
       }
-      if (value.qa && Array.isArray(value.qa.errors) && value.qa.errors.length) {
-        lines.push("验收错误（前 12 条）：");
-        for (const e of value.qa.errors.slice(0, 12)) lines.push(`  - [${e.code}] ${e.message}` + (e.file ? `（${e.file}）` : ""));
+      for (const r of value.remedies || []) {
+        if (r.kind === "instruction" && r.available) lines.push(r.label);
       }
-      const files = (value.artifacts && value.artifacts.files) || [];
-      lines.push("现有产物：" + (files.length ? files.join("、") + (value.artifacts.qc_marked ? "（原文带 QC 标记）" : "（原文无 QC 标记）") : "无"));
-      if (value.ledger) lines.push(`问题台账：${value.ledger.status ?? "—"}（处置记录 ${value.ledger.dispositions ?? 0} 条，更新于 ${value.ledger.updated ?? "—"}）`);
-      if (value.paths) {
-        lines.push("报告路径：" + (value.paths.report || "—"));
-        if (value.paths.paper_folder) lines.push("论文目录：" + value.paths.paper_folder);
-      }
-      lines.push("最近一次尝试：" + [value.latest_attempt?.run_id, value.latest_attempt?.action,
-        value.latest_attempt?.status, value.latest_attempt?.exit_code,
-        value.latest_attempt?.finished].filter(x => x !== undefined && x !== null).join(" · "));
-      if (value.latest_attempt?.error) lines.push("最近处置失败原因：" + value.latest_attempt.error);
-      if (value.latest_attempt?.result?.message) lines.push("最近处置结果：" + value.latest_attempt.result.message);
-      if (value.log_tail) lines.push("日志尾部（脱敏、截断）：\n" + value.log_tail);
+      const hints = { review: "下一步可直接与模型核对下方引文，或打开 Markdown 手动修订后复查。",
+        recheck: "可在本篇文件或 Zotero 条目中修订，再点击“复查此条目”查看新结果。",
+        finalize_paper: "本篇只需完成登记与索引。", recover_paper: "可补齐本篇尚未完成的步骤。",
+        settings: "先核对本次失败角色的服务商、模型和连接状态，再选择失败步骤。",
+        zotero: "先在 Zotero 补全条目或附件，再复查本篇。" };
+      if (hints[value.next_action]) lines.push(hints[value.next_action]);
+      showIssues(issues, (value.evidence_origin || "任务验收") + " · 正式文件", value.issue_count);
+      showIssues(value.request_evidence || [], "模型请求涉及的原文");
+      showIssues(outcome.candidate_evidence || [], "最近失败的隔离候选（未发布）");
+      const docs = value.documents || [];
+      if (docs.length) lines.push("", "正式文件", ...docs.map(d => d.kind + "  " + d.path));
+      if (value.paths?.paper_folder) lines.push("论文目录：" + value.paths.paper_folder);
+      if (value.ledger) historical.push(`问题台账：${value.ledger.status} · 处置 ${value.ledger.dispositions || 0} 次`);
+      if (value.paths?.report) historical.push("报告路径：" + value.paths.report);
+      if (outcome.log || value.paths?.log) historical.push("日志路径：" + (outcome.log || value.paths.log));
+      if (latest.run_id) historical.push("最近记录：" + [latest.run_id, latest.action, latest.status, latest.finished].filter(Boolean).join(" · "));
+      if (value.log_tail) historical.push(value.log_tail);
       this.text("diagnosis-text", lines.join("\n"));
-      const box = this.el("diagnosis-remedies");
-      box.replaceChildren();
-      for (const remedy of value.remedies || []) {
-        if (remedy.kind === "instruction") continue; // guidance text only, no fake retry button
+      this.text("diagnosis-history", historical.join("\n"));
+      const primary = this.el("diagnosis-primary"), other = this.el("diagnosis-remedies");
+      primary.replaceChildren(); other.replaceChildren();
+      const add = (box, id, label, meta) => {
         const button = this.doc.createElementNS(htmlNS, "button");
-        button.type = "button";
-        button.textContent = this.client.redact(remedy.label);
-        button.setAttribute("aria-label", this.client.redact(remedy.label));
-        button.remedyAction = remedy.id;
-        button.remedyMeta = remedy;
-        if (remedy.available !== true) {
-          button.disabled = true;
-          button.setAttribute("title", this.client.redact(remedy.reason || "当前不可用"));
-        }
+        button.type = "button"; button.remedyAction = id; button.remedyMeta = meta;
+        button.textContent = this.client.redact(label);
         box.appendChild(button);
+      };
+      for (const r of value.remedies || []) {
+        if (r.kind !== "instruction" && r.available) add(r.id === value.next_action ||
+          (r.id === "recheck" && !value.accepted) ? primary : other, r.id, r.label, r);
       }
-      const uriButton = this.doc.createElementNS(htmlNS, "button");
-      uriButton.type = "button"; uriButton.textContent = "在 Zotero 中打开";
-      uriButton.remedyAction = "__open_zotero";
-      uriButton.remedyMeta = {};
-      const copyButton = this.doc.createElementNS(htmlNS, "button");
-      copyButton.type = "button"; copyButton.textContent = "复制本篇诊断";
-      copyButton.remedyAction = "__copy";
-      copyButton.remedyMeta = {};
-      box.appendChild(uriButton); box.appendChild(copyButton);
+      if (value.next_action === "settings") add(primary, "__settings", "打开模型设置", {});
+      for (const d of docs) add(primary, "__open_file", "打开 " + d.kind, d);
+      add(value.next_action === "zotero" ? primary : other, "__open_zotero", "在 Zotero 中打开", {});
+      add(other, "__copy", "复制本篇诊断", {});
       this.text("diagnosis-result", "");
-      const instructions = (value.remedies || []).filter(r => r.kind === "instruction");
-      if (instructions.length) this.text("diagnosis-result", "需人工处理的事项：\n" +
-        instructions.map(r => "- " + r.label).join("\n"));
+    }
+    confirmAction({ title, summary, files = [], acknowledge = false, acknowledgeText = "我已了解将替换已有内容，并同意备份后替换（手工修改不会自动合并）。", label = "确认执行" }) {
+      if (this.closed || this.cancelConfirmation) return Promise.resolve(false);
+      const overlay = this.el("action-confirm"), main = this.el("panel-scroll");
+      const cancel = this.el("action-confirm-cancel"), run = this.el("action-confirm-run");
+      const ack = this.el("action-confirm-ack"), previous = this.doc.activeElement;
+      this.text("action-confirm-title", title);
+      this.text("action-confirm-summary", summary);
+      this.text("action-confirm-files", files.length ? `${files.length} 个文件：\n` + files.join("\n") : "没有文件清单；以处置说明为准。");
+      this.text("action-confirm-run", label);
+      this.text("action-confirm-ack-text", acknowledgeText);
+      this.el("action-confirm-ack-row").hidden = !acknowledge;
+      ack.checked = false; run.disabled = acknowledge;
+      overlay.hidden = false; main.inert = true;
+      cancel.focus();
+      return new Promise(resolve => {
+        const finish = yes => {
+          overlay.hidden = true; main.inert = false;
+          cancel.removeEventListener("click", onCancel); run.removeEventListener("click", onRun);
+          ack.removeEventListener("change", onAck); this.window.removeEventListener("keydown", onKey, true);
+          this.cancelConfirmation = null;
+          if (!this.closed) previous?.focus?.();
+          resolve(yes);
+        };
+        const onCancel = () => finish(false);
+        const onRun = () => { if (!run.disabled) finish(true); };
+        const onAck = () => { run.disabled = acknowledge && !ack.checked; };
+        const onKey = event => {
+          if (event.key === "Escape") { event.preventDefault(); event.stopPropagation?.(); finish(false); }
+          // No implicit native/default-button submission, even when focused.
+          if (event.key === "Enter") { event.preventDefault(); event.stopPropagation?.(); }
+          if (event.key === "Tab") {
+            const focusable = [this.el("action-confirm-dialog"), ...(acknowledge ? [ack] : []), cancel, ...(!run.disabled ? [run] : [])];
+            const index = focusable.indexOf(this.doc.activeElement);
+            if (event.shiftKey && index <= 0) { event.preventDefault(); focusable.at(-1).focus(); }
+            else if (!event.shiftKey && (index < 0 || index === focusable.length - 1)) { event.preventDefault(); focusable[0].focus(); }
+          }
+        };
+        this.cancelConfirmation = onCancel;
+        cancel.addEventListener("click", onCancel); run.addEventListener("click", onRun);
+        ack.addEventListener("change", onAck); this.window.addEventListener("keydown", onKey, true);
+      });
+    }
+    openItem(key) {
+      if (!key) return;
+      try {
+        if (typeof this.host.openZoteroItem === "function") {
+          this.host.openZoteroItem(key);
+        } else {
+          this.host.copyText?.("zotero://select/library/items/" + key);
+          this.message("宿主不支持直接打开；已复制 Zotero 条目链接。");
+        }
+      } catch (_) { this.message("无法在 Zotero 中打开该条目；请手动选择。", true); }
+    }
+    clearReview() {
+      this.reviewEpoch++;
+      this.review = null;
+      this.el("paper-review").hidden = true;
+      this.el("review-prompt").value = "";
+      this.el("review-open").hidden = true;
+      this.el("review-send").disabled = true;
+    }
+    async loadReview(revision = null, start = 0) {
+      const paper = this.diagnosis;
+      if (!paper || this.closed) return;
+      const stamp = ++this.reviewEpoch;
+      const count = Number(this.el("review-count").value || 16);
+      if (!Number.isInteger(count) || count < 1 || count > 120 || !Number.isInteger(start) || start < 0) {
+        this.message("请填写有效的行范围，每轮最多 120 行。", true); return;
+      }
+      this.el("paper-review").hidden = false;
+      this.el("review-send").disabled = this.el("review-apply").disabled = true;
+      this.text("review-status", "正在读取文稿和验收结果…");
+      try {
+        const v = await this.client.paperReview(paper.run_id, paper.key, "view", {revision, start, count});
+        if (this.closed || stamp !== this.reviewEpoch || this.diagnosis !== paper) return;
+        if (v.key !== paper.key || v.run_id !== paper.run_id || !Array.isArray(v.turns)) throw new Error("审阅记录与当前文献不符");
+        this.review = v;
+        const assistant = this.capabilities.includes("paper-assistant-v1");
+        this.el("review-discuss-label").hidden = !assistant;
+        this.text("review-send", assistant ? "发送并按指令处理" : "发送本轮到 API");
+        this.text("review-hint", assistant ? "模型可按需读取本篇中英文、验收记录及最近对话。你可以直接要求修改译文、验收和登记建索引。" :
+          "当前后台可审阅所选段落和生成候选。更新空闲后台后可使用对话执行。");
+        this.el("review-version").max = String(v.latest);
+        this.el("review-version").value = String(v.revision);
+        this.el("review-start").value = v.start;
+        this.el("review-count").value = count;
+        this.text("review-path", v.path + "　·　版本 " + v.revision + "/" + v.latest + "　·　第 " + v.start + "–" + v.end + " 行 / 共 " + v.total + " 行", true);
+        this.text("review-excerpt", v.excerpt, true);
+        this.text("review-full", v.full_text ?? "文件较大，请按行查看，或用上方路径在编辑器中打开。", true);
+        for (const role of ["zh", "qc"]) {
+          const profile = this.savedConfig?.[role];
+          this.text("review-" + role + "-label", (role === "qc" ? "质检模型" : "翻译模型") +
+            (profile ? " · " + profile.provider + "/" + profile.model : ""));
+        }
+        this.text("review-diff", v.diff || "此版本没有文字改动。", true);
+        this.el("review-diff-box").open = !!v.diff;
+        this.text("review-history", v.turns.map(t =>
+          "你：" + t.instruction + "\n" + t.model + "：" + t.reply +
+          (t.receipt ? "\n插件执行记录\n" + t.receipt.steps.join("\n") : "")).join("\n\n"), true);
+        this.el("review-history").scrollTop = this.el("review-history").scrollHeight;
+        const last = v.turns[v.turns.length - 1];
+        const evidence = (last?.task?.evidence?.length ? last.task.evidence : v.evidence || []).map(e => [
+          "单元 " + e.unit + (e.code ? " · " + (e.origin || "") + " " + e.code : ""),
+          e.zh_quote && "译文文件中的英文引文　" + e.zh_quote,
+          e.en && "英文" + (e.en_line ? "第 " + e.en_line + " 行" : "") + "　" + e.en,
+          e.zh && "译文" + (e.zh_line ? "第 " + e.zh_line + " 行" : "") + "　" + e.zh
+        ].filter(Boolean).join("\n")).join("\n\n");
+        this.el("review-evidence").hidden = !evidence;
+        this.text("review-evidence", evidence, true);
+        const choices = this.el("review-options");
+        choices.replaceChildren();
+        if (v.revision === v.latest && !v.drift && v.operation_status !== "running") {
+          for (const option of last?.task?.options || []) {
+            const button = this.doc.createElementNS(htmlNS, "button");
+            button.type = "button"; button.textContent = option;
+            button.addEventListener("click", () => {
+              if (this.review !== v || this.el("review-send").disabled) return;
+              this.el("review-prompt").value = option;
+              return this.sendReview();
+            });
+            choices.appendChild(button);
+          }
+        }
+        const active = v.operation_status === "running";
+        const qa = v.qa.ok ? "当前文件通过结构验收。" : v.qa.errors.map(e =>
+          e.code + (e.unit ? "（单元 " + e.unit + "）" : "") + " " + e.message).join("\n");
+        const status = active ? "本轮正在后台生成。" : v.error || (v.drift ? "正式文件已更新，请切换到当前正式文件开始新一轮。" : "");
+        this.text("review-status", [qa, v.edit_error, status].filter(Boolean).join("\n"));
+        this.el("review-send").disabled = active || v.drift || (v.revision !== 0 && v.revision !== v.latest);
+        this.el("review-apply").disabled = !!(active || v.drift || v.edit_error || !v.qa.ok || !v.revision || v.revision !== v.latest);
+        this.el("review-apply").hidden = assistant && (!v.pending_changes || this.el("review-apply").disabled);
+        if (active) await this.watchReview(paper, v.operation, stamp, v.start);
+      } catch (e) {
+        if (!this.closed && stamp === this.reviewEpoch) { this.text("review-status", e.message); this.error(e); }
+      }
+    }
+    async watchReview(paper, operation, stamp, start, instruction = null) {
+      while (!this.closed && this.diagnosis === paper && stamp === this.reviewEpoch) {
+        const result = await this.client.operation(operation);
+        if (this.closed || this.diagnosis !== paper || stamp !== this.reviewEpoch) return;
+        if (result.status !== "running") {
+          if (result.status === "completed" && instruction && this.el("review-prompt").value.trim() === instruction) {
+            this.el("review-prompt").value = "";
+            this.el("review-discuss").checked = false;
+          }
+          await this.loadReview(null, start);
+          return;
+        }
+        await new Promise(resolve => this.window.setTimeout(resolve, 2500));
+      }
+    }
+    async sendReview() {
+      const v = this.review, paper = this.diagnosis;
+      if (!v || !paper || this.el("review-send").disabled) return;
+      const instruction = this.el("review-prompt").value.trim();
+      if (!instruction) { this.el("review-prompt").focus(); return; }
+      const assistant = this.capabilities.includes("paper-assistant-v1");
+      const count = assistant ? Math.max(1, v.end - v.start + 1) : Number(this.el("review-count").value);
+      if (!assistant && (Number(this.el("review-start").value) !== v.start || !Number.isInteger(count) ||
+          count < 1 || count > 120 || Math.min(v.total, v.start + count - 1) !== v.end)) {
+        this.text("review-status", "请先点击“查看所选段落”，确认即将发送的内容。"); return;
+      }
+      const stamp = ++this.reviewEpoch;
+      this.el("review-send").disabled = this.el("review-apply").disabled = true;
+      this.text("review-status", "正在处理本轮指令…");
+      try {
+        const kind = assistant ? (this.el("review-discuss").checked ? "discuss" : "task") : "turn";
+        const op = await this.client.paperReview(paper.run_id, paper.key, kind, {
+          revision: v.latest, sha256: v.sha256, from_live: !v.revision, start: v.start, count,
+          role: this.el("review-qc").checked ? "qc" : "zh", instruction });
+        if (stamp !== this.reviewEpoch || this.closed) return;
+        await this.watchReview(paper, op, stamp, v.start, instruction);
+      } catch (e) {
+        if (!this.closed && stamp === this.reviewEpoch) {
+          this.text("review-status", e.message + "。点击“单篇 API 交互审阅”可重新读取后台状态。");
+          this.error(e);
+        }
+      }
     }
     remedyAction(action, meta) {
       if (this.closed) return;
-      if (action === "__open_zotero") {
-        const key = this.diagnosis?.key;
-        if (!key) return;
-        try {
-          if (typeof this.host.openZoteroItem === "function") {
-            this.host.openZoteroItem(key);
-          } else {
-            this.host.copyText?.("zotero://select/library/items/" + key);
-            this.message("宿主不支持直接打开；已复制 Zotero 条目链接。");
-          }
-        } catch (_) { this.message("无法在 Zotero 中打开该条目；请手动选择。", true); }
+      if (action === "__settings") { this.el("jump-models").click(); return; }
+      if (action === "__open_file") {
+        const doc = this.diagnosis?.documents?.find(d => d.kind === meta.kind && d.path === meta.path);
+        if (!doc) return;
+        try { this.host.openPaperFile(this.diagnosis.citekey, doc.kind, doc.path); }
+        catch (_) { this.message("未能打开 Obsidian，请使用诊断中列出的正式文件路径。", true); }
         return;
       }
+      if (action === "__open_zotero") return this.openItem(this.diagnosis?.key);
       if (action === "__copy") {
-        const text = this.el("diagnosis-text").textContent;
+        const text = [this.el("diagnosis-text"), this.el("diagnosis-history")].map(el => el.textContent).join("\n");
         const copied = (() => { try { return this.host.copyText?.(text) === true; } catch (_) { return false; } })();
         this.message(copied ? "已复制脱敏诊断。" : "复制失败：请手动选中诊断文本复制。", !copied);
         return;
@@ -1396,30 +1550,44 @@ var LibrarySyncPanel = (() => {
           const token = typeof result.token === "string" ? result.token : "";
           if (!token) throw new Bridge.SafeError("PROTOCOL", "预览未返回一次性令牌；未执行任何动作，请重试预览。");
           const params = {};
-          const confirmLines = [`对 ${this.diagnosis.citekey || key} 执行「${action}」？`, "预览：",
-            JSON.stringify({ ...result, token: "[已隐藏]" }, null, 2).slice(0, 4000)];
-          if (Array.isArray(result.user_edit_conflicts) && result.user_edit_conflicts.length) {
-            if (!this.window.confirm("检测到疑似你的手动修改：\n" + result.user_edit_conflicts.join("\n") +
-              "\n\n确定要用流水线候选替换这些修改吗？（原字节会先备份）")) return;
-            params.overwrite = "user_edited_confirmed";
+          if (action === "publish_review") {
+            if (!this.review || this.review.revision !== result.revision || this.review.sha256 !== result.sha256)
+              throw new Bridge.SafeError("OPERATION", "候选版本已更新，请重新查看后再采用。");
+            params.revision = result.revision;
+            params.sha256 = result.sha256;
           }
-          if (action === "reparse_source") {
-            if (!this.window.confirm("全新解析会对 PDF 重新跑 MinerU（费用高、耗时）。\n确认继续？")) return;
-            params.explicit_fresh_parse = true;
-          }
-          if (!this.window.confirm(confirmLines.join("\n") + "\n\n确认执行？")) return;
+          const names = { reparse_source: "重新解析 PDF 并生成候选产物", repair_zh: "定向修复译文", retranslate_zh: "重新翻译中文",
+            manual_maintain: "保留当前版本，转为人工维护", finalize_paper: "只完成本篇登记与索引",
+            retry_qc: "重跑原文质检", recover_paper: "补齐本篇失败步骤", adopt_existing: "采纳现有产物",
+            recheck: "复查此条目", migrate_metadata: "迁移旧版元数据", defer: "暂缓本篇", exclude: "排除本篇", undo: "撤销上次处置" };
+          const name = names[action] || meta.label || action;
+          const conflicts = Array.isArray(result.user_edit_conflicts) ? result.user_edit_conflicts : [];
+          const steps = { folders: "准备目录", md: "MinerU 解析", qc: "原文质检", zh: "中文翻译" };
+          const lines = [`文献：${this.diagnosis.citekey || key}`, `操作：${name}`,
+            result.steps?.length ? "步骤：" + result.steps.map(s => steps[s] || s).join(" → ") : "",
+            result.model_settings || "", result.message || "", ...(result.notes || []),
+            action === "reparse_source" ? "将重新调用 MinerU，产生费用，并可能重新生成中文。旧批注不会自动合并。" : "",
+            ...conflicts].filter(Boolean);
+          if (!await this.confirmAction({ title: "确认：" + name, summary: lines.join("\n\n"),
+            files: result.will_backup || [], acknowledge: conflicts.length > 0 || action === "reparse_source" || action === "manual_maintain",
+            ...(action === "manual_maintain" ? { acknowledgeText: "我确认保留当前文件，由我人工维护；这不代表自动 QA 通过。" } : {}),
+            label: "确认执行：" + name }) || this.closed) return;
+          if (conflicts.length) params.overwrite = "user_edited_confirmed";
+          if (action === "reparse_source") params.explicit_fresh_parse = true;
+          if (action === "manual_maintain") params.accept_manual = true;
           const applyId = await this.client.remedySubmit(runId, key, action, { confirm: true, params, token });
           if (this.closed) return;
-          const applied = await this.awaitOperation(applyId, "处置执行", 600000);
+          const applied = await this.awaitOperation(applyId, "处置执行", 7200000);
           if (this.closed) return;
           const text = applied.status === "failed"
             ? "处置失败：" + this.client.redact(applied.error || "请查看任务报告。")
-            : "处置结果：" + this.client.redact(JSON.stringify(applied.result, null, 2)).slice(0, 6000);
+            : "处置结果：" + this.client.redact(applied.result?.message || (applied.result?.ok ? "操作完成。" : "请查看本篇诊断。"));
           this.text("diagnosis-result", text);
-          this.message(applied.status === "failed" ? "处置失败；详情见诊断区。" : "处置完成；详情见诊断区。", applied.status === "failed");
+          const failed = applied.status === 'failed' || applied.result?.ok === false;
+          this.message(failed ? "处置未通过；详情见诊断区。" : "处置完成；详情见诊断区。", failed);
           // Refresh the diagnosis view so statuses/remedies move with reality.
           const fresh = await this.client.diagnosis(runId, key);
-          if (!this.closed) { this.diagnosis = fresh; this.renderDiagnosis(); this.text("diagnosis-result", text); }
+          if (!this.closed && this.diagnosis?.key === key && this.diagnosis?.run_id === runId) { this.diagnosis = fresh; this.renderDiagnosis(); this.text("diagnosis-result", text); }
         } finally { this.remedyBusy = false; }
       });
     }
@@ -1697,7 +1865,9 @@ var LibrarySyncPanel = (() => {
       // item is "pending review" only when every required step already has
       // its artifact, and that still never claims QA acceptance.
       const review = readyItems.filter(p => this.reviewItem(p, choices.get(p.key))).length;
-      return { discovered: discovered.size, ready: readyItems.length,
+      const groups = { backlog: 0, closeout: 0, user_modified: 0, attention: 0 };
+      for (const p of deferred) groups[p.discovery_status in groups ? p.discovery_status : "attention"]++;
+      return { discovered: discovered.size, ready: readyItems.length, groups,
                deferredCount: deferred.length, deferred,
                fresh: readyItems.length - review, review };
     }
@@ -1729,13 +1899,13 @@ var LibrarySyncPanel = (() => {
     }
     renderSelections() {
       const target = this.el("preview-rows"); target.replaceChildren(); this.selectionControls = [];
-      for (const [items, deferred] of [[this.preview.items, false], [this.preview.deferred, true]]) {
+      for (const [items, deferred] of [[this.preview.items.filter(p => !p.blocked?.length), false], [this.previewCounts().deferred, true]]) {
         for (const p of items) {
           const tr = this.doc.createElementNS(htmlNS, "tr");
           const choice = this.selections.find(row => row.key === p.key);
           for (const field of ["include", "translate"]) {
             const cell = this.doc.createElementNS(htmlNS, "td");
-            if (deferred) cell.textContent = field === "include" ? "暂缓" : "—";
+            if (deferred) cell.textContent = field === "include" ? this.discoveryLabel(p) : "—";
             else {
               const input = this.doc.createElementNS(htmlNS, "input");
               input.type = "checkbox"; input.setAttribute("type", "checkbox"); input.checked = choice[field];
@@ -1752,10 +1922,21 @@ var LibrarySyncPanel = (() => {
             }
             tr.appendChild(cell);
           }
-          for (const value of [p.citekey || p.key, p.title, this.rowDescription(p, deferred)]) {
+          for (const value of [p.citekey ? `${p.citekey}（${p.key}）` : p.key, p.title, this.rowDescription(p, deferred)]) {
             const cell = this.doc.createElementNS(htmlNS, "td"); cell.textContent = this.client.redact(value || "—"); tr.appendChild(cell);
           }
           this.rowDescriptions.set(p.key, tr.children[tr.children.length - 1]);
+          if (deferred && p.blocker_code === "missing_creator") {
+            const open = this.doc.createElementNS(htmlNS, "button");
+            open.type = "button"; open.textContent = "在 Zotero 中补充作者"; open.openItemKey = p.key;
+            tr.children[tr.children.length - 1].appendChild(open);
+          }
+          if (deferred && Bridge.RUN_ID.test(p.run_id || "")) {
+            const button = this.doc.createElementNS(htmlNS, "button");
+            button.type = "button"; button.textContent = "查看原因与处置";
+            button.diagnosisKey = p.key; button.diagnosisRun = p.run_id;
+            tr.children[tr.children.length - 1].appendChild(button);
+          }
           target.appendChild(tr);
         }
       }
@@ -1772,10 +1953,12 @@ var LibrarySyncPanel = (() => {
       const notice = this.el("deferred-notice");
       notice.hidden = counts.deferred.length === 0;
       this.text("deferred-notice", counts.deferred.length
-        ? "暂缓条目（本次不执行；原因如下，未改动 Zotero 与 Library）：\n" + counts.deferred.map(p =>
-            `${p.citekey || p.key}（${p.key}）${p.title ? " " + p.title : ""}：` +
-            `${(Array.isArray(p.blocked) ? p.blocked : []).join("；") || "未提供原因"}`).join("\n")
+        ? `本次不执行 ${counts.deferredCount} 篇：待下批 ${counts.groups.backlog} 篇、待收尾 ${counts.groups.closeout} 篇、已修改待确认 ${counts.groups.user_modified} 篇、需处理 ${counts.groups.attention} 篇。\n` +
+          "逐篇原因见下表。超出批次上限不算失败；待收尾不自动重做；已有中文批注和修订默认保留。"
         : "");
+    }
+    discoveryLabel(p) {
+      return ({ backlog: "待下批", closeout: "待收尾", user_modified: "已修改，待确认", attention: "需处理" })[p.discovery_status] || "需处理";
     }
     changeSelection(control) {
       if (!this.selectionControls.includes(control) || control.disabled || this.busy || this.pending || this.startAttempted) return;
@@ -1850,10 +2033,10 @@ var LibrarySyncPanel = (() => {
         }).join("；");
         const itemOf = key => this.preview.items.find(p => p.key === key) || {};
         const choiceOf = key => selections.find(row => row.key === key);
-        const yes = this.window.confirm(`确认执行预演 ${id}？\n本次选择 ${selections.filter(p => p.include).length} 篇，其中 ${selections.filter(p => p.include && p.translate).length} 篇允许按需翻译、预计需补齐产物 ${selections.filter(p => p.include && !this.reviewItem(itemOf(p.key), choiceOf(p.key))).length} 篇、已有成果待复核 ${selections.filter(p => p.include && this.reviewItem(itemOf(p.key), choiceOf(p.key))).length} 篇（仍需完整验收）；暂缓 ${counts.deferredCount} 篇。\n` +
+        const yes = await this.confirmAction({ title: "确认同步", summary: `确认执行预演 ${id}？\n本次选择 ${selections.filter(p => p.include).length} 篇，其中 ${selections.filter(p => p.include && p.translate).length} 篇允许按需翻译、预计需补齐产物 ${selections.filter(p => p.include && !this.reviewItem(itemOf(p.key), choiceOf(p.key))).length} 篇、已有成果待复核 ${selections.filter(p => p.include && this.reviewItem(itemOf(p.key), choiceOf(p.key))).length} 篇（仍需完整验收）；暂缓 ${counts.deferredCount} 篇。\n` +
           `本次任务冻结模型：${modelLines}。\n` +
           (selections.some(p => p.include && p.translate) ? "本次按逐篇选项执行原文、QC、按需翻译及收尾。" : "本次执行原文、QC 及收尾，不新增译文。") + "已有译文保留。" +
-          "关闭本面板不会停止任务，请保持 Zotero 运行。\n是否开始？");
+          "关闭本面板不会停止任务，请保持 Zotero 运行。\n是否开始？", label: "确认运行所选文献" });
         if (!yes || this.closed) return;
         this.startAttempted = true;
         this.startResult = await this.client.start(id, selections);
@@ -1871,45 +2054,21 @@ var LibrarySyncPanel = (() => {
       const base = { provider, model: this.el(`${phase}-model`).value,
         reasoning_effort: this.el(`${phase}-effort`).value,
         timeout: Number(this.el(`${phase}-timeout`).value), max_tokens: Number(this.el(`${phase}-max-tokens`).value) };
-      // The zcode login has no endpoint URL, protocol or extra body; its plan
-      // (explicit subscription route) only exists on plan-aware bridges, so an
-      // old bridge keeps receiving the legacy body it can still validate.
-      if (provider === "zcode") return this.capabilities.includes("zcode-plans-v1")
-        ? { ...base, plan: this.el(`${phase}-plan`).value === "start" ? "start" : "coding" } : base;
       return { ...base,
         thinking: this.el(`${phase}-thinking`).value, protocol: this.el(`${phase}-protocol`).value,
         base_url: this.el(`${phase}-base-url`).value.trim().replace(/\/+$/, ""), models_url: this.el(`${phase}-models-url`).value.trim(),
         extra_body: extra, endpoint_confirmed: this.endpointConfirmed[phase] };
-    }
-    legacyBridgeModel(model) {
-      // Old (pre-zcode-plans-v1) bridges reject unknown fields: a zcode draft
-      // loses the plan field and keeps the five legacy fields they validate.
-      if (model?.provider === "zcode" && !this.capabilities.includes("zcode-plans-v1")) {
-        const { plan, ...legacy } = model;
-        return legacy;
-      }
-      return model;
     }
     fillConfig(value, verified = true, preserveDraft = false) {
       if (this.closed) return;
       this.configured = value.configured; this.credentials = value.credentials; this.configDirty = preserveDraft;
       this.credentialsVerified = verified;
       this.savedConfig = value.config;
-      const plans = this.readZcodePlans(value.zcodePlans);
-      if (plans) this.zcodePlans = plans;
       for (const phase of preserveDraft ? [] : ["qc", "zh"]) {
-        // Legacy five-field profiles omitted thinking intentionally. A new-template
-        // default must not convert that omission into an explicit enabled request.
-        // zcode hydrates separately: it has no thinking or endpoint fields, and
-        // injecting the legacy thinking default would make Bridge.profile reject
-        // the whole row (zcode forbids every extended field) and abort the
-        // hydration of the other role. Its inputs show the honest "default"
-        // (the login never sends a thinking parameter).
         const saved = value.config[phase];
-        const profile = saved.provider === "zcode"
-          ? { ...Bridge.hydrationDefaults("zcode"), ...saved }
+        const retired = saved.provider === "zcode";
+        const profile = retired ? { provider: "", model: saved.model, timeout: saved.timeout || 1500, thinking: "default", reasoning_effort: "default" }
           : { ...Bridge.hydrationDefaults(saved.provider), thinking: "default", ...saved };
-        this.el(phase + "-plan").value = profile.plan === "start" ? "start" : "coding";
         for (const [field, key] of [["provider", "provider"], ["model", "model"], ["effort", "reasoning_effort"],
           ["thinking", "thinking"], ["protocol", "protocol"], ["base-url", "base_url"], ["models-url", "models_url"],
           ["timeout", "timeout"], ["max-tokens", "max_tokens"]]) {
@@ -1918,15 +2077,11 @@ var LibrarySyncPanel = (() => {
           const cell = profile[key];
           this.el(`${phase}-${field}`).value = cell === undefined ? "" : cell;
         }
-        if (profile.provider === "zcode") this.el(phase + "-thinking").value = "default";
         this.el(`${phase}-extra-body`).value = JSON.stringify(profile.extra_body || {}, null, 2);
         this.endpointConfirmed[phase] = profile.endpoint_confirmed === true;
-        this.profileProviders[phase] = profile.provider;
-        // A hydrated (legacy) zcode profile immediately shows its honest
-        // availability state and the migration path; other providers clear it.
-        this.text(phase + "-provider-notice", profile.provider === "zcode"
-          ? this.zcodePlanNotice(phase, profile.plan === "start" ? "start" : "coding") : "");
-        if (this.testStates[phase]?.profile !== JSON.stringify(Bridge.profile(profile, true))) {
+        this.profileProviders[phase] = saved.provider;
+        this.text(phase + "-provider-notice", retired ? this.retiredRoleReason(phase) : "");
+        if (retired || this.testStates[phase]?.profile !== JSON.stringify(Bridge.profile(profile, true))) {
           delete this.testStates[phase]; this.text(phase + "-test-state", "尚未测试当前配置。");
         }
         const options = this.modelOptions[phase];
@@ -1964,17 +2119,12 @@ var LibrarySyncPanel = (() => {
     saveConfig(keysOnly = false) {
       return this.action(async () => {
         if (!this.connected || this.pathsDirty) throw new Bridge.SafeError("CONNECT", "请先连接 bridge；尚未发送，输入保留。");
-        const unsupportedPlan = this.zcodeUnsupportedReason("qc") || this.zcodeUnsupportedReason("zh");
-        if (unsupportedPlan) throw new Bridge.SafeError("CAPABILITY", unsupportedPlan);
+        const unsupportedPlan = this.retiredRoleReason("qc") || this.retiredRoleReason("zh");
+        if (!keysOnly && unsupportedPlan) throw new Bridge.SafeError("CAPABILITY", unsupportedPlan);
         const schoolReason = this.tongjiSupportReason(keysOnly);
         if (schoolReason) throw new Bridge.SafeError("CAPABILITY", schoolReason);
         let normalized = keysOnly ? null : Bridge.config({ schema: 1, qc: this.readModel("qc"), zh: this.readModel("zh") });
         if (normalized) for (const phase of ["qc", "zh"]) normalized[phase] = this.confirmEndpoint(phase, normalized[phase]);
-        if (normalized && !this.capabilities.includes("zcode-plans-v1")) {
-          // Old bridges reject the plan field; their legacy zcode rows keep
-          // the five fields they have always validated.
-          for (const phase of ["qc", "zh"]) normalized[phase] = this.legacyBridgeModel(normalized[phase]);
-        }
         const keys = this.changedKeys(["glm", "deepseek", "tongji"]);
         if (keysOnly && !Object.keys(keys).length) { this.message("Key 没有修改，无需重复保存。"); return; }
         if (this.active && Object.keys(keys).length) throw new Bridge.SafeError("CONFIG", "已有任务运行，不能更新密钥；请等待任务结束后保存，或仅保存模型（不改 Key）。");
@@ -2088,20 +2238,13 @@ var LibrarySyncPanel = (() => {
         if (!this.connected || this.pathsDirty) throw new Bridge.SafeError("CONNECT", "请先连接 bridge。");
         if (!this.capabilities.includes("model-profiles-v2")) throw new Bridge.SafeError("CAPABILITY", "请更新空闲的 bridge 后重新连接，新模型参数不能发送给旧服务。");
         if (kind === "test" && !this.capabilities.includes("model-test-role-v1")) throw new Bridge.SafeError("CAPABILITY", "本地服务尚未支持区分 QC / ZH 测试；请更新空闲的 bridge 后重新连接，未发送测试请求。");
-        const unsupportedPlan = this.zcodeUnsupportedReason(phase);
+        const unsupportedPlan = this.retiredRoleReason(phase);
         if (unsupportedPlan) throw new Bridge.SafeError("CAPABILITY", unsupportedPlan);
         let model = Bridge.profile(this.readModel(phase));
         if (model.provider === "tongji" && !this.capabilities.includes("tongji-api-v1")) throw new Bridge.SafeError("CAPABILITY", "本机服务尚不支持同济 API，请更新 bridge 后重新连接；尚未发送请求。");
-        if (model.provider === "zcode") {
-          // The CLI test starts a headless ZCode process and can take a minute.
-          if (this.credentials.zcode !== true) throw new Bridge.SafeError("CONFIG", "本机 ZCode 尚未登录 GLM；请打开 ZCode 登录后重试，或改用 API Key 服务商。");
-          this.text("model-result", "正在通过本机 ZCode 登录发送测试请求（启动无头进程，约需一分钟）…");
-        } else {
-          // A paid test always follows the existing endpoint confirmation.
-          model = this.confirmEndpoint(phase, model);
-          if (!this.credentials[model.provider]) throw new Bridge.SafeError("CONFIG", "请先保存所选 provider 的密钥。");
-        }
-        const id = await this.client.test(this.legacyBridgeModel(model), phase);
+        model = this.confirmEndpoint(phase, model);
+        if (!this.credentials[model.provider]) throw new Bridge.SafeError("CONFIG", "请先保存所选 provider 的密钥。");
+        const id = await this.client.test(model, phase);
         if (this.closed) return;
         this.pending = { id, kind, phase, provider: model.provider, profile: JSON.stringify(model), endpoint: Bridge.endpointSignature(model) }; this.message("模型请求已提交，等待结果…");
         this.text("model-result", `操作 ${id} · 测试模型`);
@@ -2191,6 +2334,7 @@ var LibrarySyncPanel = (() => {
     }
     close() {
       if (this.closed) return;
+      this.cancelConfirmation?.();
       this.clearSecrets();
       this.closed = true; this.epoch++;
       for (const picker of Object.values(this.pickers)) picker.destroy();

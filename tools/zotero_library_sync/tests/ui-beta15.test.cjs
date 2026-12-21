@@ -13,6 +13,68 @@ const BETA15_CAPS = ["keys-v1", "mineru-v1", "translation-policy-v1", "credentia
 
 function ui(f) { return baseUI(f); }
 
+test("paper review opens without submitting, sends explicit feedback, and displays a separate candidate", async () => {
+  const f = diagnosisFixture(BLOCKED_VIEW(), {capabilities: [...BETA15_CAPS, "paper-review-v1"]});
+  const ordinary = f.override;
+  let sent;
+  f.override = request => {
+    if (new URL(request.url).pathname !== "/v1/paper-review") return ordinary(request);
+    const body = JSON.parse(request.body);
+    if (body.kind === "turn") { sent = body; return {status:200, data:{operation:OP}}; }
+    const revision = sent ? 1 : 0;
+    return {status:200, data:{run_id: RUN, key:"ABCDEFG2", revision, latest:revision,
+      sha256:"a".repeat(64), path:"example_ZH.md", total:2, start:1, end:2,
+      full_text:sent ? "修订后的全文" : "原稿", excerpt:"所选段落", diff:sent ? "+修订" : "",
+      qa:{ok:true, errors:[]}, turns:sent ? [{revision, instruction:sent.instruction, reply:"依据原文", model:"qc-test"}] : []}};
+  };
+  const u = ui(f); await u.controller.init(); await openDiagnosis(u);
+  assert.equal(u.el("review-open").hidden, false);
+  await u.el("review-open").emit("click");
+  assert.equal(sent, undefined);
+  assert.equal(u.el("review-full").textContent, "原稿");
+  u.el("review-qc").checked = true;
+  u.el("review-prompt").value = "对照原文修改这一句";
+  await u.el("review-send").emit("click");
+  assert.equal(sent.instruction, "对照原文修改这一句");
+  assert.equal(sent.role, "qc");
+  assert.equal(u.el("review-full").textContent, "修订后的全文");
+  assert.match(u.el("review-history").textContent, /依据原文/);
+  assert.match(u.el("review-diff").textContent, /修订/);
+  assert.equal(f.remedyBodies.length, 0);
+  u.controller.close();
+});
+
+test("assistant sends natural instructions, shows cited lines and receipts, and executes a concrete reply", async () => {
+  const f = diagnosisFixture(BLOCKED_VIEW(), {capabilities: [...BETA15_CAPS, "paper-review-v1", "paper-assistant-v1"]});
+  const normal = f.override, sent = [];
+  f.override = request => {
+    if (new URL(request.url).pathname !== "/v1/paper-review") return normal(request);
+    const body = JSON.parse(request.body);
+    if (body.kind !== "view") { sent.push(body); return {status:200, data:{operation:OP}}; }
+    const n = sent.length;
+    return {status:200, data:{run_id:RUN, key:"ABCDEFG2", revision:n, latest:n, total:3, start:1, end:3,
+      sha256:"a".repeat(64), path:"sample.md", excerpt:"节选", full_text:"全文", diff:"", qa:{ok:true, errors:[]},
+      turns:!n ? [] : [{revision:n, instruction:sent[n-1].instruction, reply:"原译与原文一致。", model:"示例模型",
+        task:{options:n === 1 ? ["保留原译并登记建索引"] : [], evidence:[{unit:60, en:"We later present", zh:"我们将在下文给出", zh_line:286}]},
+        receipt:{steps:[n === 1 ? "已核验" : "已登记，索引已刷新"]}}]}};
+  };
+  const u = ui(f); await u.controller.init(); await openDiagnosis(u);
+  await u.el("review-open").emit("click");
+  u.el("review-start").value = "999";
+  u.el("review-discuss").checked = true;
+  u.el("review-prompt").value = "先把原句给我核验";
+  await u.el("review-send").emit("click");
+  assert.equal(sent[0].kind, "discuss");
+  assert.match(u.el("review-evidence").textContent, /286.*我们将在下文给出/);
+  await u.el("review-options").children[0].emit("click");
+  assert.equal(sent[1].kind, "task");
+  assert.equal(sent[1].instruction, "保留原译并登记建索引");
+  assert.match(u.el("review-history").textContent, /已登记，索引已刷新/);
+  assert.equal(u.el("review-apply").hidden, true);
+  assert.equal(u.window.confirms.length, 0);
+  u.controller.close();
+});
+
 function diagnosisFixture(view, { active = false, capabilities = BETA15_CAPS } = {}) {
   const f = fixture();
   f.state = { active, text: "synthetic current", view: structuredClone(view) };
@@ -69,6 +131,25 @@ async function openDiagnosis(u) {
   await row.children[row.children.length - 1].children[0].emit("click");
 }
 
+test("failed translation shows real paths and excerpts before any model call, with a direct review entry", async t => {
+  const f = diagnosisFixture(BLOCKED_VIEW(), {capabilities: [...BETA15_CAPS, "paper-review-v1"]});
+  const path = "C:/Fixture/Library/papers/Sample2026/Sample2026_ZH.md";
+  Object.assign(f.diagnosis, {next_action: "review", can_review: true, documents: [{kind: "ZH", path}],
+    evidence: [{code: "translation_placeholder", message: "译文有占位符", path,
+      snippets: [{label: "译文", path, line: 42, text: "TODO"}]}]});
+  const u = ui(f); t.after(() => u.controller.close());
+  const opened = []; u.host.openPaperFile = (...args) => opened.push(args);
+  await u.controller.init(); await openDiagnosis(u);
+  assert.equal(u.el("review-open").hidden, false);
+  assert.equal(u.el("review-open").className, "primary");
+  assert.ok(u.el("diagnosis-text").textContent.includes(path));
+  assert.match(u.el("diagnosis-text").textContent, /42 行\nTODO/);
+  await u.el("diagnosis-primary").children.find(b => b.remedyAction === "__open_file").emit("click");
+  assert.deepEqual(opened, [["Sample2026", "ZH", path]]);
+  assert.equal(f.posts("/v1/paper-review").length, 0);
+  assert.equal(f.remedyBodies.length, 0);
+});
+
 test("per-paper detail button opens a bounded diagnosis with executable actions", async () => {
   const f = diagnosisFixture(BLOCKED_VIEW());
   const u = ui(f); await u.controller.init();
@@ -78,11 +159,31 @@ test("per-paper detail button opens a bounded diagnosis with executable actions"
   assert.match(u.el("diagnosis-text").textContent, /quote_source/);
   const buttons = [...u.el("diagnosis-remedies").children];
   assert.ok(buttons.some(b => b.textContent === "定向修复译文" && !b.disabled));
-  assert.ok(buttons.some(b => b.textContent === "重跑质检" && b.disabled));
+  assert.ok(!buttons.some(b => b.textContent === "重跑质检"));
   assert.ok(buttons.some(b => b.textContent === "仅重新翻译中文" && !b.disabled));
   // Instruction remedies render as guidance, never as fake retry buttons.
   assert.ok(!buttons.some(b => b.textContent.includes("缺少正本")));
-  assert.match(u.el("diagnosis-result").textContent, /缺少正本/);
+  assert.match(u.el("diagnosis-text").textContent, /缺少正本/);
+  u.controller.close();
+});
+
+test("manual maintenance sends explicit consent and renders content separately from indexing", async () => {
+  const f = diagnosisFixture(BLOCKED_VIEW());
+  f.diagnosis.content_status = "人工维护（保留当前版本，非自动验收）";
+  f.diagnosis.sync_status = "待登记/索引收尾";
+  f.diagnosis.remedies.push({id:"manual_maintain", label:"保留当前版本", kind:"local", available:true});
+  f.remedyPreview.action = "manual_maintain";
+  f.remedyPreview.notes = ["人工维护不代表自动 QA 通过"];
+  const u = ui(f); await u.controller.init(); await openDiagnosis(u);
+  assert.match(u.el("diagnosis-text").textContent, /人工维护/);
+  assert.match(u.el("diagnosis-text").textContent, /待登记/);
+  let shown;
+  u.controller.confirmAction = async spec => { shown = spec; return true; };
+  await u.controller.remedyAction("manual_maintain", {});
+  assert.equal(shown.acknowledge, true);
+  assert.match(shown.acknowledgeText, /不代表自动 QA/);
+  assert.equal(f.remedyBodies.at(-1).params.accept_manual, true);
+  assert.equal(f.remedyBodies.at(-1).params.overwrite, undefined);
   u.controller.close();
 });
 
@@ -90,9 +191,33 @@ test("old bridge explains missing diagnosis support instead of failing silently"
   const f = diagnosisFixture(BLOCKED_VIEW(), { capabilities: BETA15_CAPS.filter(c => c !== "diagnosis-v1") });
   const u = ui(f); await u.controller.init();
   await openDiagnosis(u);
-  assert.equal(u.el("diagnosis-section").hidden, true);
+  assert.equal(u.el("diagnosis-section").hidden, false);
+  assert.match(u.el('diagnosis-text').textContent, /重启空闲后台/);
+  assert.equal(u.el('diagnosis-section').scrollOptions.block, 'start');
   assert.match(u.el("message").textContent, /不支持单篇诊断/);
   assert.equal(f.requests.filter(r => r.url.includes("/v1/diagnosis")).length, 0);
+  u.controller.close();
+});
+
+test('long task tables scroll a successful diagnosis into view', async () => {
+  const f=diagnosisFixture(BLOCKED_VIEW(Array.from({length:30},(_,i)=>({key:'ABCDEFG2',citekey:'Sample'+i,accepted:false}))));
+  const u=ui(f);await u.controller.init();await openDiagnosis(u);
+  assert.equal(u.el('diagnosis-section').hidden,false);
+  assert.equal(u.el('diagnosis-section').scrollOptions.block,'start');
+  u.controller.close();
+});
+
+test('idle old backend is replaced and active backend cannot be restarted', async () => {
+  const f=diagnosisFixture(BLOCKED_VIEW(),{capabilities:['history-v1']});
+  const u=ui(f);let restarts=0;
+  u.host.restartBackend=async pid=>{assert.equal(pid, f.manifest.pid);restarts++;f.state.backend={pid:9876,version:'0.2.0-beta.21'};};
+  await u.controller.init();
+  await u.el('restart-backend').emit('click');
+  assert.equal(restarts,1);
+  assert.match(u.el('backend-status').textContent,/0.2.0-beta.21/);
+  f.state.active=true;await u.controller.tick();
+  assert.equal(u.el('restart-backend').disabled,true);
+  await u.controller.restartBackend();assert.equal(restarts,1);
   u.controller.close();
 });
 
@@ -121,6 +246,32 @@ test("remedy executes only after a token-bound preview and explicit confirmation
   assert.match(u.el("diagnosis-result").textContent, /处置完成/);
   // The one-time token never reaches the DOM.
   assert.ok(!u.el("diagnosis-result").textContent.includes("synthetic-one-time-token"));
+  u.controller.close();
+});
+
+test('a remedy lasting over ten minutes remains attached until its result', async () => {
+  const f=diagnosisFixture(BLOCKED_VIEW());const u=ui(f);await u.controller.init();await openDiagnosis(u);
+  const original=u.controller.awaitOperation.bind(u.controller);
+  u.controller.awaitOperation=async(id,label,limit)=>{
+    if(label!=='处置执行')return original(id,label,limit);
+    const operation=u.controller.client.operation, now=Date.now, timer=u.window.setTimeout;
+    let calls=0, time=0;
+    u.controller.client.operation=async()=>calls++===0 ? {status:'running'} : {status:'completed',result:f.remedyApplied};
+    Date.now=()=>{time+=11*60000;return time;};u.window.setTimeout=fn=>queueMicrotask(fn);
+    try{return await original(id,label,limit);}
+    finally{Date.now=now;u.window.setTimeout=timer;u.controller.client.operation=operation;}
+  };
+  await u.el('diagnosis-remedies').children.find(b=>b.remedyAction==='repair_zh').emit('click');
+  assert.match(u.el('message').textContent,/处置完成/);
+  u.controller.close();
+});
+
+test('completed operation with failed candidate is reported as unsuccessful', async () => {
+  const f=diagnosisFixture(BLOCKED_VIEW());f.remedyApplied={ok:false,message:'候选未通过；未发布'};
+  const u=ui(f);await u.controller.init();await openDiagnosis(u);
+  await u.el('diagnosis-remedies').children.find(b=>b.remedyAction==='repair_zh').emit('click');
+  assert.match(u.el('message').textContent,/处置未通过/);
+  assert.equal(u.el('message').getAttribute('data-error'),'true');
   u.controller.close();
 });
 
@@ -265,5 +416,62 @@ test("acronym save is disabled without the acronyms-v1 capability", async () => 
   await u.controller.previewScope([]);
   await u.controller.tick();
   assert.equal(u.el("acronym-section").hidden, true);  // not even offered on old bridges
+  u.controller.close();
+});
+const { Panel } = require('./helpers.cjs');
+const flush = () => new Promise(resolve => setImmediate(resolve));
+test('large remedy preview stays in a scrollable dialog; Enter never submits and cancel preserves files', async () => {
+  const f=diagnosisFixture(BLOCKED_VIEW());
+  f.remedyPreview.will_backup=Array.from({length:300},(_,i)=>`assets/${i}.jpg`);
+  const u=ui(f);u.controller.confirmAction=Panel.Controller.prototype.confirmAction;
+  await u.controller.init();await openDiagnosis(u);
+  const pending=u.el('diagnosis-remedies').children.find(b=>b.remedyAction==='repair_zh').emit('click');
+  await flush();
+  assert.equal(u.el('action-confirm').hidden,false);
+  assert.equal(u.doc.activeElement,u.el('action-confirm-cancel'));
+  assert.match(u.el('action-confirm-title').textContent,/定向修复译文/);
+  assert.ok(!u.el('action-confirm-summary').textContent.includes('assets/'));
+  assert.ok(!u.el('action-confirm-files').textContent.includes('synthetic-one-time-token'));
+  assert.match(u.el('action-confirm-files').textContent,/300 个文件/);
+  const enter=await u.window.emit('keydown',{key:'Enter'});assert.equal(enter.defaultPrevented,true);
+  assert.equal(f.remedyBodies.length,1);assert.equal(u.window.confirms.length,0);
+  await u.el('action-confirm-cancel').emit('click');await pending;
+  assert.equal(f.remedyBodies.length,1);assert.equal(u.el('panel-scroll').inert,false);
+  u.controller.close();
+});
+test('reparse has an explicit named button and unchecked replacement acknowledgement', async()=>{
+  const f=diagnosisFixture(BLOCKED_VIEW());f.remedyPreview.action='reparse_source';
+  f.remedyPreview.steps=['folders','md','qc','zh'];f.remedyPreview.user_edit_conflicts=['中文含我的批注，默认保留'];
+  const u=ui(f);u.controller.confirmAction=Panel.Controller.prototype.confirmAction;
+  await u.controller.init();await openDiagnosis(u);
+  const pending=u.controller.remedyAction('reparse_source',{});await flush();
+  assert.equal(u.el('action-confirm-run').disabled,true);
+  assert.match(u.el('action-confirm-run').textContent,/重新解析 PDF/);
+  assert.match(u.el('action-confirm-summary').textContent,/我的批注/);
+  await u.el('action-confirm-run').emit('click');assert.equal(f.remedyBodies.length,1);
+  u.el('action-confirm-ack').checked=true;await u.el('action-confirm-ack').emit('change');
+  await u.el('action-confirm-run').emit('click');await pending;
+  assert.equal(f.remedyBodies[1].action,'reparse_source');
+  assert.deepEqual(f.remedyBodies[1].params,{overwrite:'user_edited_confirmed',explicit_fresh_parse:true});
+  assert.equal(u.window.confirms.length,0);u.controller.close();
+});
+test('closing a pending confirmation never dispatches a remedy',async()=>{
+  const f=diagnosisFixture(BLOCKED_VIEW());const u=ui(f);
+  u.controller.confirmAction=Panel.Controller.prototype.confirmAction;
+  await u.controller.init();await openDiagnosis(u);
+  const pending=u.controller.remedyAction('repair_zh',{});await flush();
+  u.controller.close();await pending;assert.equal(f.remedyBodies.length,1);
+  assert.equal(u.el('action-confirm').hidden,true);
+});
+test('discovery uses bounded grouped summary and links the original task for attention rows',async()=>{
+  const f=diagnosisFixture(BLOCKED_VIEW());const u=ui(f);await u.controller.init();
+  const deferred=['backlog','closeout','user_modified','attention'].map((status,i)=>({key:`DEFER00${i}`,citekey:'Paper'+i,
+    title:'title',discovery_status:status,run_id:RUN,blocked:['reason']}));
+  u.controller.renderPreview({preview_id:RUN,text:'preview',items:[],deferred});
+  assert.match(u.el('deferred-notice').textContent,/待下批 1 篇、待收尾 1 篇、已修改待确认 1 篇、需处理 1 篇/);
+  assert.equal(u.el('deferred-notice').textContent.split('\n').length,2);
+  assert.equal(u.el('preview-rows').children.length,4);
+  const row=u.el('preview-rows').children[1],button=row.children.at(-1).children[0];
+  assert.equal(button.diagnosisRun,RUN);assert.equal(button.diagnosisKey,'DEFER001');
   u.controller.close();
 });
