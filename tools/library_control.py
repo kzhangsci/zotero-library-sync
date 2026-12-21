@@ -1,4 +1,4 @@
-# Library Sync standalone export; LicensePending. See release/BUILD.md.
+# Library Sync standalone export; Original source MIT; bundled distribution AGPL. See release/DISTRIBUTION_LICENSE.md.
 from __future__ import annotations
 import copy
 import datetime as dt
@@ -185,6 +185,8 @@ def prepare_recovery(client, run_id, attempt=None):
     state = _read(root / 'state.json')
     if state.get('id') != run_id or state.get('control_schema') != 1 or state.get('status') != 'blocked' or (state.get('monitor_done') is not True) or state.get('finalize_phase') or state.get('resume_of') or state.get('worker_resume_of'):
         raise RuntimeError('仅支持“已请求暂停但未生成暂停凭据”的原始受阻任务')
+    from library_issues import assert_automatic_allowed
+    assert_automatic_allowed(s.RUNS, state.get('papers', []))
     if not (root / 'pause_request.json').is_file():
         raise RuntimeError('该任务没有暂停请求记录，不能按遗留暂停恢复')
     if (root / 'pause_receipt.json').is_file():
@@ -274,6 +276,8 @@ def prepare_resume(client, run_id, attempt=None):
     state = _read(root / 'state.json')
     if state.get('id') != run_id or state.get('control_schema') != 1 or state.get('status') != 'paused' or (state.get('monitor_done') is not True) or state.get('finalize_phase'):
         raise RuntimeError('仅支持有完整安全暂停记录的任务；历史中断不能冒充安全暂停')
+    from library_issues import assert_automatic_allowed
+    assert_automatic_allowed(s.RUNS, state.get('papers', []))
     if state.get('controller') and s.progress.owner_matches(state['controller']):
         raise RuntimeError('原控制器尚未退出，请稍后继续')
     dispatch_file = root / 'resume_dispatch.json'
@@ -593,6 +597,8 @@ def resume_published(client, run_id, *, apply=False, attempt=None):
 
     def prepare():
         original = _read(root / 'state.json')
+        from library_issues import assert_automatic_allowed
+        assert_automatic_allowed(s.RUNS, original.get('papers', []))
         if original.get('id') != run_id or original.get('control_schema') != 1 or original.get('status') not in ('blocked', 'attention') or (not original.get('monitor_done')) or (not original.get('baseline')) or (not original.get('published_indexes')) or (original.get('finalize_phase') not in ('indexes_published', 'library_commit_started', 'finalized')) or (not isinstance(original.get('finalize', {}).get('commit_paths'), list)):
             raise RuntimeError('缺少完整索引发布/提交意图凭据，不能自动恢复')
         if original.get('controller') and s.progress.owner_matches(original['controller']):
