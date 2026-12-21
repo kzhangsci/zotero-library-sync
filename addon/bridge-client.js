@@ -1,0 +1,370 @@
+/* Pure protocol layer. Transport and filesystem access are injected for offline tests. */
+var LibrarySyncBridge = (() => {
+  "use strict";
+  const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const ITEM_KEY = /^[A-Z0-9]{8}$/;
+  const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+  const PROVIDERS = ["glm", "deepseek"];
+  const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,255}$/;
+  const EFFORT = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+  const EXTENDED = ["base_url", "models_url", "protocol", "thinking", "extra_body", "endpoint_confirmed"];
+  class SafeError extends Error {
+    constructor(code, message) { super(message); this.name = "SafeError"; this.code = code; }
+  }
+  const fail = (code, message) => { throw new SafeError(code, message); };
+  const object = x => x !== null && typeof x === "object" && !Array.isArray(x);
+  function integer(x, min, max, label) {
+    if (!Number.isInteger(x) || x < min || x > max) fail("INPUT", `${label}须为 ${min}–${max} 的整数。`);
+    return x;
+  }
+  function paths(value) {
+    const absolute = /^[A-Za-z]:\\/;
+    const clean = p => typeof p === "string" && absolute.test(p) &&
+      !/[\x00-\x1f"<>|?*]/.test(p) && !p.slice(2).includes(":") &&
+      !p.split("\\").some(s => s === ".." || s === "." || /[. ]$/.test(s));
+    const repo = String(value?.repo || "").trim().replaceAll("/", "\\").replace(/\\+$/, "");
+    const pythonw = String(value?.pythonw || "").trim().replaceAll("/", "\\");
+    if (!clean(repo) || !clean(pythonw) || !/\\pythonw\.exe$/i.test(pythonw)) {
+      fail("PATH", "请输入 Windows 本地绝对路径；Python 路径必须指向 pythonw.exe。不要输入命令或引号。");
+    }
+    return { repo, pythonw };
+  }
+  function descriptor(value) {
+    if (!object(value) || value.schema !== 1 || value.host !== "127.0.0.1" ||
+        !Number.isInteger(value.port) || value.port < 1024 || value.port > 65535 ||
+        !Number.isSafeInteger(value.pid) || value.pid < 1 ||
+        typeof value.token !== "string" || !/^[\x21-\x7e]{16,512}$/.test(value.token)) {
+      fail("DESCRIPTOR", "bridge 连接文件无效：须为 schema 1、127.0.0.1、合法端口、PID 和随机 token。");
+    }
+    // Never expose this object in UI, errors, prefs or logging.
+    return { schema: 1, host: "127.0.0.1", port: value.port, token: value.token, pid: value.pid };
+  }
+  function model(value) {
+    if (!object(value) || !PROVIDERS.includes(value.provider) ||
+        typeof value.reasoning_effort !== "string" || !EFFORT.test(value.reasoning_effort) || typeof value.model !== "string" ||
+        !MODEL_ID.test(value.model.trim()) || value.model.includes("://")) {
+      fail("INPUT", "请填写有效模型名称，并选择 provider 与 reasoning effort。");
+    }
+    return { provider: value.provider, model: value.model.trim(), reasoning_effort: value.reasoning_effort };
+  }
+  function profileDefaults(provider) {
+    if (!PROVIDERS.includes(provider)) fail("INPUT", "Provider / Key 来源须为 glm 或 deepseek；API 地址可另行自填。");
+    return { provider, model: "", reasoning_effort: "default", timeout: 1500, max_tokens: 32768,
+      base_url: provider === "glm" ? "https://open.bigmodel.cn/api/paas/v4" : "https://api.deepseek.com",
+      models_url: provider === "glm" ? "" : "https://api.deepseek.com/models",
+      protocol: "openai_chat_completions", thinking: "default", extra_body: {}, endpoint_confirmed: false };
+  }
+  function endpoint(value, base = false) {
+    if (typeof value !== "string" || !value || value.length > 2048 || /[^\x21-\x7e]|[?#\\%]/.test(value)) fail("INPUT", "API 地址必须为无凭据、查询参数或片段的 HTTPS 地址。");
+    let url;
+    try { url = new URL(value); } catch (_) { fail("INPUT", "API 地址格式无效。"); }
+    const host = url.hostname.toLowerCase().replace(/\.$/, "");
+    if (url.protocol !== "https:" || url.username || url.password || !host.includes(".") ||
+        /(^localhost$|\.(?:localhost|local|localdomain|internal|lan)$)/.test(host) ||
+        /^(?:0|10|127|169\.254|192\.168|172\.(?:1[6-9]|2\d|3[01]))(?:\.|$)/.test(host) ||
+        value.split("/").some(s => s === "." || s === "..")) fail("INPUT", "API 地址必须指向可信任的公网 HTTPS 服务，不能指向本机或内网。");
+    if (base && /\/chat\/completions\/?$/i.test(url.pathname)) fail("INPUT", "API 基址不要包含 /chat/completions，程序会追加该路径。");
+    return value.replace(/\/+$/, base ? "" : "/");
+  }
+  function extraBody(value) {
+    const blocked = new Set("model messages stream streamoptions maxtokens maxcompletiontokens reasoningeffort thinking headers header extraheaders defaultheaders authorization authentication auth apikey xapikey key keys token accesstoken bearer cookie cookies password secret credentials credential baseurl modelsurl url endpoint protocol provider endpointconfirmed proxy proxies verify cert timeout tools toolchoice toolcalls functions functioncall paralleltoolcalls extrabody extraquery query params".split(" "));
+    let count = 0;
+    const walk = (item, depth = 0) => {
+      if (++count > 256 || depth > 5) fail("INPUT", "附加参数 JSON 过大或嵌套过深。");
+      if (object(item)) {
+        if (Object.keys(item).length > 64) fail("INPUT", "附加参数字段过多。");
+        for (const [key, child] of Object.entries(item)) {
+          if (!/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/.test(key) || blocked.has(key.replace(/[_.-]/g, "").toLowerCase())) fail("INPUT", "附加参数不能包含凭据、地址、模型核心字段或工具调用。");
+          walk(child, depth + 1);
+        }
+      } else if (Array.isArray(item)) item.forEach(child => walk(child, depth + 1));
+      else if (typeof item === "string") { if (item.length > 4096) fail("INPUT", "附加参数文本过长。"); }
+      else if (typeof item === "number") { if (!Number.isFinite(item) || Math.abs(item) > Number.MAX_SAFE_INTEGER) fail("INPUT", "附加参数数值无效。"); }
+      else if (item !== null && typeof item !== "boolean") fail("INPUT", "附加参数须为 JSON。");
+    };
+    if (!object(value)) fail("INPUT", "附加参数须为 JSON 对象。");
+    walk(value);
+    if (JSON.stringify(value).length > 16384) fail("INPUT", "附加参数 JSON 过大。");
+    return JSON.parse(JSON.stringify(value));
+  }
+  function profile(value, allowEmpty = false) {
+    const empty = allowEmpty && typeof value?.model === "string" && !value.model.trim();
+    const result = { ...model(empty ? { ...value, model: "model-list" } : value),
+      timeout: integer(value.timeout ?? 1500, 1, 1500, "timeout"),
+      max_tokens: integer(value.max_tokens ?? 32768, 1, value.provider === "glm" ? 131072 : 393216, "max_tokens") };
+    if (empty) result.model = "";
+    if (!EXTENDED.some(k => Object.hasOwn(value, k))) return result;
+    const d = profileDefaults(result.provider);
+    if ((value.protocol ?? d.protocol) !== d.protocol) fail("INPUT", "当前支持 openai_chat_completions；Responses / Anthropic 需要独立适配，不能仅更改名称或 URL。");
+    if (!["default", "enabled", "disabled"].includes(value.thinking ?? "default")) fail("INPUT", "Thinking 须为 default、enabled 或 disabled。");
+    if (value.endpoint_confirmed !== undefined && typeof value.endpoint_confirmed !== "boolean") fail("INPUT", "API 地址确认状态无效。");
+    return { ...result, base_url: endpoint(value.base_url ?? d.base_url, true),
+      models_url: (value.models_url ?? d.models_url) === "" ? "" : endpoint(value.models_url ?? d.models_url),
+      protocol: d.protocol, thinking: value.thinking ?? "default", extra_body: extraBody(value.extra_body ?? {}),
+      endpoint_confirmed: value.endpoint_confirmed ?? false };
+  }
+  function config(value) {
+    if (!object(value) || value.schema !== 1) fail("INPUT", "模型配置 schema 必须为 1。");
+    const result = { schema: 1 };
+    for (const phase of ["qc", "zh"]) {
+      if (typeof value[phase]?.model !== "string" || !value[phase].model.trim()) {
+        fail("INPUT", `请填写${phase === "qc" ? "质检 QC" : "翻译 ZH"}的模型 ID；若只想先存密钥，请点击“仅保存 API Keys”。本次尚未发送，输入框保留。`);
+      }
+      result[phase] = profile(value[phase]);
+    }
+    return result;
+  }
+  function defaults() {
+    const phase = () => ({ provider: "glm", model: "", reasoning_effort: "default", timeout: 1500, max_tokens: 32768 });
+    return { schema: 1, qc: phase(), zh: phase() };
+  }
+  function publicConfig(value) {
+    if (!object(value) || typeof value.configured !== "boolean" || !object(value.credentials) ||
+        !PROVIDERS.every(p => typeof value.credentials[p] === "boolean") ||
+        !(value.config === null && !value.configured || object(value.config) && value.config.schema === 1)) {
+      fail("PROTOCOL", "bridge 配置响应格式不符。");
+    }
+    // Unconfigured servers may return empty model names. Only keep public fields.
+    const result = defaults();
+    for (const phase of ["qc", "zh"]) {
+      if (value.config === null) break;
+      const row = value.config[phase];
+      if (!object(row) || !PROVIDERS.includes(row.provider) || !EFFORT.test(row.reasoning_effort) ||
+          typeof row.model !== "string" || !Number.isInteger(row.timeout) || !Number.isInteger(row.max_tokens)) {
+        fail("PROTOCOL", "bridge 模型配置响应格式不符。");
+      }
+      result[phase] = profile(row, true);
+    }
+    return { configured: value.configured, config: result,
+      credentials: { glm: value.credentials.glm, deepseek: value.credentials.deepseek } };
+  }
+  function status(value) {
+    if (!object(value) || typeof value.active !== "boolean" ||
+        !(value.view === null || object(value.view)) || typeof value.text !== "string") {
+      fail("PROTOCOL", "bridge 状态响应格式不符。");
+    }
+    return value;
+  }
+  function previewBody(value) {
+    if (!object(value) || !Array.isArray(value.keys) || value.keys.length > 25 || !value.keys.every(k => typeof k === "string" && ITEM_KEY.test(k))) {
+      fail("INPUT", "最多选择 25 篇文献；key 必须为 8 位大写字母/数字，空列表仅用于检测新增。");
+    }
+    const translate = value.translate === undefined ? true : value.translate;
+    if (typeof translate !== "boolean") fail("INPUT", "翻译选项必须为布尔值。");
+    return { keys: [...new Set(value.keys)], translate, workers: integer(value.workers, 1, 4, "workers"),
+      chunk_parallel: integer(value.chunk_parallel, 1, 2, "chunk_parallel"), limit: integer(value.limit, 0, 25, "limit") };
+  }
+  function route(method, path) {
+    const allowed = method === "GET"
+      ? ["/v1/status", "/v1/config", "/v1/mineru"].includes(path) || (path.startsWith("/v1/operations/") && UUID.test(path.slice(15)))
+      : method === "POST" && ["/v1/config", "/v1/keys", "/v1/mineru", "/v1/credentials/reveal", "/v1/test", "/v1/models", "/v1/preview", "/v1/start"].includes(path);
+    if (!allowed) fail("ROUTE", "拒绝协议以外的 bridge 请求。");
+  }
+  function keyUpdates(keys, providers = PROVIDERS) {
+    if (!object(keys) || Object.keys(keys).some(p => !providers.includes(p))) fail("INPUT", "密钥字段无效。");
+    const sanitized = {};
+    for (const p of providers) {
+      if (keys[p] === undefined || keys[p] === "") continue;
+      if (typeof keys[p] !== "string") fail("INPUT", "密钥格式无效；未发送。");
+      const value = keys[p].trim();
+      if (!value) continue;
+      if (!/^[\x21-\x7e]{1,4096}$/.test(value)) fail("INPUT", "密钥格式无效：请只粘贴 Key，不要包含内部空格、换行或说明文字。未发送，输入保留。");
+      sanitized[p] = value;
+    }
+    return sanitized;
+  }
+  function mineruStatus(value) {
+    if (!object(value) || typeof value.configured !== "boolean" || typeof value.saved !== "boolean" ||
+        !["environment", "encrypted", "legacy_file", "missing"].includes(value.source)) fail("PROTOCOL", "MinerU 保存状态响应格式不符。");
+    return { configured: value.configured, saved: value.saved, source: value.source };
+  }
+  function modelChoices(value, provider) {
+    if (!object(value) || value.provider !== provider || !PROVIDERS.includes(provider) ||
+        !["provider_api", "bundled_catalog"].includes(value.source) || !Array.isArray(value.models) ||
+        value.models.length > 512 || !value.models.every(m => typeof m === "string" && MODEL_ID.test(m) && !m.includes("://")) ||
+        typeof value.notice !== "string" || value.notice.length > 1000) fail("MODEL", "模型选项响应无效；当前模型未改动。");
+    const details = {};
+    if (value.details !== undefined) {
+      if (!object(value.details) || Object.keys(value.details).length > 512) fail("MODEL", "模型参数候选响应无效。");
+      for (const [id, entry] of Object.entries(value.details)) {
+        if (!value.models.includes(id) || !object(entry)) fail("MODEL", "模型参数候选与模型 ID 不符。");
+        const result = {};
+        if (entry.effort_levels !== undefined) {
+          if (!Array.isArray(entry.effort_levels) || entry.effort_levels.length > 16 || !entry.effort_levels.every(x => typeof x === "string" && EFFORT.test(x))) fail("MODEL", "模型 effort 候选无效。");
+          result.effort_levels = [...new Set(entry.effort_levels)];
+        }
+        if (entry.default_effort !== undefined) {
+          if (typeof entry.default_effort !== "string" || !EFFORT.test(entry.default_effort)) fail("MODEL", "模型默认 effort 无效。");
+          result.default_effort = entry.default_effort;
+        }
+        if (Number.isSafeInteger(entry.max_output_tokens) && entry.max_output_tokens > 0) result.max_output_tokens = entry.max_output_tokens;
+        details[id] = result;
+      }
+    }
+    return { provider, models: [...new Set(value.models)], source: value.source, notice: value.notice, details };
+  }
+  class Client {
+    constructor(io, getPaths) {
+      this.io = io; this.getPaths = getPaths; this.session = null; this.connecting = null;
+      this.closed = false; this.sensitive = new Set(); this.revealedSensitive = new Map();
+    }
+    redact(value) {
+      let text = String(value ?? "");
+      for (const secret of [...this.sensitive, ...this.revealedSensitive.values()]) text = text.split(secret).join("[已隐藏]");
+      return text.replace(/\bsk-[A-Za-z0-9_-]+/g, "[已隐藏]")
+        .replace(/((?:token|api[_ -]?key|authorization|X-Library-Sync-Token)\s*[=:]\s*)[^\s,;]+/gi, "$1[已隐藏]");
+    }
+    ensureOpen() { if (this.closed) fail("CLOSED", "面板已关闭。"); }
+    async readDescriptor() {
+      this.ensureOpen();
+      const p = paths(this.getPaths());
+      let data;
+      try { data = await this.io.readJSON(p.repo + "\\.secrets\\plugin_bridge.json"); }
+      catch (e) {
+        this.ensureOpen();
+        if (e?.code === "MISSING") fail("MISSING", "尚无 bridge 连接文件。请点击“连接 / 启动服务”。");
+        fail("DESCRIPTOR", "无法读取 bridge 连接文件；请检查路径、权限与 JSON 格式。");
+      }
+      this.ensureOpen();
+      const parsed = descriptor(data);
+      this.sensitive.add(parsed.token);
+      return parsed;
+    }
+    async request(method, path, body) {
+      route(method, path);
+      this.ensureOpen();
+      if (!this.session) {
+        const loaded = await this.readDescriptor();
+        this.ensureOpen();
+        this.session = loaded;
+      }
+      for (let attempt = 0; attempt < 2; attempt++) {
+        this.ensureOpen();
+        const current = this.session;
+        if (!current) fail("CLOSED", "连接已释放，请重新连接。");
+        let response;
+        try {
+          response = await this.io.request(`http://127.0.0.1:${current.port}${path}`, {
+            method, headers: { "X-Library-Sync-Token": current.token, "Content-Type": "application/json" },
+            body: body === undefined ? undefined : JSON.stringify(body),
+            redirect: "error", credentials: "omit", cache: "no-store"
+          });
+        } catch (e) {
+          // An adapter failure is not evidence that the server is down.
+          if (e instanceof SafeError && ["TRANSPORT", "REDIRECT", "RESPONSE"].includes(e.code)) throw e;
+          fail("NETWORK", "bridge 无响应或请求超时。请重新连接并查看状态；未自动重发写入请求。");
+        }
+        if (this.closed) fail("CLOSED", "面板已关闭。");
+        if ([401, 403].includes(response.status)) {
+          if (attempt === 0) {
+            const refreshed = await this.readDescriptor();
+            this.ensureOpen();
+            this.session = refreshed;
+            continue;
+          }
+          fail("AUTH", "bridge 授权已失效；重新读取后仍未通过，请检查服务后手动连接。");
+        }
+        // The bridge owns safe_error(); display only its short {error} field after redaction.
+        if (response.status < 200 || response.status >= 300) {
+          if (path === "/v1/credentials/reveal") fail("CREDENTIAL", "无法显示已存 Key；请核实保存状态及服务版本。未修改任何密钥。");
+          const detail = response.status === 400 && typeof response.data?.error === "string"
+            ? "：" + this.redact(response.data.error.slice(0, 1000)) : "；请查看状态与报告目录。";
+          fail("HTTP", `bridge 请求失败（HTTP ${Number(response.status) || 0}）${detail}`);
+        }
+        if (!object(response.data)) fail("PROTOCOL", "bridge 返回了无效 JSON 对象。");
+        return response.data;
+      }
+    }
+    async connect(launch = false) {
+      if (this.connecting) return this.connecting;
+      this.connecting = this._connect(launch);
+      try { return await this.connecting; } finally { this.connecting = null; }
+    }
+    async _connect(launch) {
+      this.session = null;
+      try { return await this.getStatus(); }
+      catch (e) {
+        if (!launch || !["MISSING", "NETWORK"].includes(e.code)) throw e;
+      }
+      if (this.closed) fail("CLOSED", "面板已关闭。");
+      const p = paths(this.getPaths());
+      try { await this.io.launch(p.pythonw, [p.repo + "\\tools\\library_plugin_bridge.py", "--serve", "--apply"]); }
+      catch (_) { fail("LAUNCH", "无法启动 pythonw bridge。请核对 Pythonw、Repo 和 bridge 脚本是否存在。"); }
+      // Launch is not success. Confirm a live, authenticated status endpoint.
+      for (let attempt = 0; attempt < 8; attempt++) {
+        if (this.closed) fail("CLOSED", "面板已关闭；已启动的服务仍独立运行。");
+        await this.io.sleep(500);
+        this.session = null;
+        try { return await this.getStatus(); }
+        catch (e) { if (!["MISSING", "NETWORK"].includes(e.code)) throw e; }
+      }
+      fail("LAUNCH", "已请求启动进程，但尚未确认 bridge 可用。请查看报告目录并手动重连；这不表示同步成功。");
+    }
+    async getStatus() { return status(await this.request("GET", "/v1/status")); }
+    async getConfig() { return publicConfig(await this.request("GET", "/v1/config")); }
+    async getMineru() { return mineruStatus(await this.request("GET", "/v1/mineru")); }
+    async saveConfig(value, keys) {
+      this.ensureOpen();
+      const normalized = config(value), sanitized = keyUpdates(keys);
+      for (const secret of Object.values(sanitized)) this.sensitive.add(secret);
+      return publicConfig(await this.request("POST", "/v1/config", { config: normalized, keys: sanitized }));
+    }
+    async saveKeys(keys) {
+      this.ensureOpen();
+      const sanitized = keyUpdates(keys);
+      for (const secret of Object.values(sanitized)) this.sensitive.add(secret);
+      return publicConfig(await this.request("POST", "/v1/keys", { keys: sanitized }));
+    }
+    async saveMineru(value) {
+      this.ensureOpen();
+      const key = keyUpdates({ mineru: value }, ["mineru"]).mineru || "";
+      if (key) this.sensitive.add(key);
+      return mineruStatus(await this.request("POST", "/v1/mineru", { key }));
+    }
+    async revealKey(provider) {
+      if (![...PROVIDERS, "mineru"].includes(provider)) fail("INPUT", "不支持的密钥类型。");
+      try {
+        const value = await this.request("POST", "/v1/credentials/reveal", { provider, confirm: true });
+        this.ensureOpen();
+        if (!object(value) || value.provider !== provider || typeof value.key !== "string" ||
+            !/^[\x21-\x7e]{1,4096}$/.test(value.key) ||
+            !["encrypted", "legacy_file", "environment"].includes(value.source)) {
+          fail("CREDENTIAL", "已存 Key 响应无效；未显示，未修改任何密钥。");
+        }
+        this.revealedSensitive.set(provider, value.key);
+        return { provider, key: value.key, source: value.source };
+      } catch (_) {
+        // Never render the response, exception detail, or a secret-shaped field.
+        fail("CREDENTIAL", "无法显示已存 Key；请核实保存状态及服务版本。未修改任何密钥。");
+      }
+    }
+    forgetRevealed(provider) { this.revealedSensitive.delete(provider); }
+    async operationRequest(path, body) {
+      const result = await this.request("POST", path, body);
+      if (!UUID.test(result.operation)) fail("PROTOCOL", "bridge 未返回有效 operation UUID。");
+      return result.operation;
+    }
+    preview(value) { return this.operationRequest("/v1/preview", previewBody(value)); }
+    test(value) { return this.operationRequest("/v1/test", EXTENDED.some(k => Object.hasOwn(value, k)) ? profile(value) : model(value)); }
+    models(provider, value = null) {
+      if (!PROVIDERS.includes(provider)) fail("INPUT", "请选择有效 provider。");
+      if (value && value.provider !== provider) fail("INPUT", "模型列表的 Provider 与配置不一致。");
+      return this.operationRequest("/v1/models", value ? profile(value, true) : { provider });
+    }
+    async operation(id) {
+      if (!UUID.test(id)) fail("INPUT", "无效 operation UUID。");
+      const result = await this.request("GET", "/v1/operations/" + id);
+      if (!["running", "completed", "failed"].includes(result.status)) fail("PROTOCOL", "bridge 操作状态无效。");
+      return result;
+    }
+    async start(previewId) {
+      if (!RUN_ID.test(previewId)) fail("INPUT", "缺少有效预演 ID，请先预演。");
+      const result = await this.request("POST", "/v1/start", { preview_id: previewId, confirm: true });
+      if (!RUN_ID.test(result.run_id) || typeof result.started !== "boolean") fail("PROTOCOL", "bridge 未返回有效 run_id 和 started。");
+      return { run_id: result.run_id, started: result.started };
+    }
+    close() { this.closed = true; this.session = null; this.sensitive.clear(); this.revealedSensitive.clear(); }
+  }
+  return { Client, SafeError, paths, descriptor, config, defaults, profile, profileDefaults, previewBody, model, keyUpdates, modelChoices, UUID, ITEM_KEY, RUN_ID };
+})();
+if (typeof module !== "undefined") module.exports = LibrarySyncBridge;
