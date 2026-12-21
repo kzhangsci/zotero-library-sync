@@ -1,6 +1,14 @@
 # Library Sync · Zotero 文献同步
 
-Windows x64 上的 Zotero 10.0 插件。选中文献或检测任意分类中的新增条目，预演后在后台整理正本和批注本、解析 PDF、质检，并按需生成段落对照的中文译文。任务页显示验收、索引与本地 Git 提交进度。
+**当前版本：0.2.0-beta.22。** 继续使用 MinerU 解析文字、公式和表格，不引入 Docling，不增加 PyMuPDF 解析前检查。保留现有 PDF 基础处理依赖。普通插图保留图注、按需手动配图；现有文献不自动重新解析。
+
+**已有批注与单篇收尾（2026-11-20）**：任务详情中，未修改且结构验收通过的文献可选“只完成本篇登记与索引”；已手工修订 EN/ZH、加入批注或截图的文献可先选“保留当前版本，转为人工维护”，再做单篇登记。人工维护不代表自动 QA 通过；自动发现和旧任务恢复不会重做它，可在原历史任务详情中撤销。单篇登记不提交 Git。失败的同批文献不会阻塞其他已通过文献的单篇登记。
+
+新解析保留图注，默认隐藏 MinerU 的 `content_list.json` 明确标注为插图的图片；原始图片资产仍保留。公式图、表格图、缺少分类信息或类型不明的图片继续显示，避免损失科学内容。新格式允许在正文中补充截图，并把个人批注放在 Obsidian 的 `[!note]`、`[!tip]` 或 `[!question]` callout 中；这些不参与英中对齐。直接修改正文仍会触发对齐检查，应明确转为人工维护。已有文献保持原样，不批量重解析或删图。
+
+支持 Windows x64，并新增 macOS 13+（Apple Silicon / Intel）候选支持的 Zotero 10.0 插件。macOS 安装方式和实际验收范围见 [macOS 指南](MACOS.md)。选中文献或检测任意分类中的新增条目，预演后在后台整理正本和批注本、解析 PDF、质检，并按需生成段落对照的中文译文。任务页显示验收、索引与本地 Git 提交进度。
+
+**beta.16 更新**：保留 PyMuPDF 和 MinerU；新增 macOS 路径/启动、Keychain 凭据、进程身份、任务锁、内容快照提交和离线安装入口。自有代码采用 MIT，包含 PyMuPDF/MuPDF 的组合发行遵守 AGPL，见 [发行许可说明](DISTRIBUTION_LICENSE.md)。macOS 功能以实际验收范围为准。
 
 **beta.15 更新**：混合失败的批次也能安全暂停——已有验收、已暂停与未通过验收的文献在同一张暂停凭据里各自留证，恢复只补健康子集的缺失步骤，失败文献进入“待处理清单”而不阻塞、也不被伪装成已通过；历史遗留的“请求过暂停但未生成凭据”受阻任务提供证据核验式恢复（只读核验后启动新子任务，原记录不改动）。恢复前可预览“原任务冻结模型 vs 当前已保存模型”并显式选择，默认沿用冻结配置，选择后若保存的配置再变化则拒绝执行。任务页每篇文献新增“详情”：错误码中文释义、失败阶段、文件/单元证据、日志尾部、问题台账状态与可用处置。处置动作先预览再确认（一次性令牌绑定文献字节、模型配置与身份，变化须重新预览），模型类动作全部在隔离候选目录执行并完整验收，通过才逐文件发布并可回滚；“仅重新翻译中文”从核验过的当前 EN 生成全新 ZH 候选，不重解析 PDF。新增随包公共期刊缩写基础表（常见海洋/地学期刊的文件名/引用键短码，非 ISO 4 缩写），个人覆盖表优先；未知期刊在预演中可直接补表保存。三个月报告清理不会删除活跃恢复证据、未决问题台账或排除偏好。
 
@@ -8,18 +16,23 @@ Windows x64 上的 Zotero 10.0 插件。选中文献或检测任意分类中的�
 
 ## 下载和安装
 
-从 [GitHub Releases](https://github.com/kzhangsci/zotero-library-sync/releases/tag/v0.2.0-beta.15) 下载 beta.15 XPI，在 Zotero 的插件管理器中从文件安装。新安装还需要 Windows 后台包。已有用户应等当前任务结束后更新插件，并重启空闲后台服务以加载后台修复。以下命令可用源码和官方依赖生成完整安装包。准备 Windows x64、Python 3.12 或以上、Git、Zotero 和 Better BibTeX，在下载并解压的源码根目录运行：
+升级后台文件后，在面板点击“更新 / 重启空闲后台”，重新加载新代码并核验后台版本。
+该按钮不会下载或覆盖程序文件，不会开始同步，也不会重做已验收文献。
+同步、处置或其他写入操作未结束时拒绝重启；旧版未完成的模型列表查询/连接测试可能取消。
+“详情”中的“补齐本篇失败步骤”只处理所选失败篇：按需质检、补齐缺失中文，候选完整验收后再写回。
+
+从 [GitHub Releases](https://github.com/kzhangsci/zotero-library-sync/releases) 下载对应版本 XPI（本地构建产物位于 release/dist），在 Zotero 的插件管理器中从文件安装。新安装还需要对应系统的后台包；macOS 安装请按上面的 macOS 指南操作。已有用户应等当前任务结束后更新插件，并重启空闲后台服务以加载后台修复。以下命令可用源码和官方依赖生成完整安装包。准备 Windows x64、Python 3.12 或以上、Git、Zotero 和 Better BibTeX，在下载并解压的源码根目录运行：
 
 ```powershell
 py -3 -B release/fetch_dependencies.py --apply
 py -3 -B tools/build_library_release.py --apply
 ```
 
-生成的 Windows ZIP 位于 `release/dist`。第三方运行时由构建者从上游下载，构建器逐项校验锁文件中的 SHA-256。GitHub Release 提供插件、源码和 Windows 后台包。项目尚未指定开源许可证。
+生成的 Windows ZIP 位于 `release/dist`。第三方运行时由构建者从上游下载，构建器逐项校验锁文件中的 SHA-256。GitHub Release 提供插件、源码和 Windows 后台包。自有源码采用 MIT；集成 PyMuPDF/MuPDF 的组合发行遵守 AGPL。第三方许可与对应源码义务见发行许可说明。
 
 ## 配置 Windows 后台
 
-解压 `library-sync-0.2.0-beta.15-windows-x64.zip` 到普通目录。先预演：
+解压 `library-sync-0.2.0-beta.22-windows-x64.zip` 到普通目录。先预演：
 
 ```powershell
 .\setup.ps1 -LibraryDir 'D:\Research\Library' -BaselineDate '2026-10-25' `
@@ -48,7 +61,7 @@ DATA 的 `.gitignore` 排除凭据、缓存、解析产物、output 和 CLI 工�
 Library 由用户单独选择。安装配置为 `app/library-sync.json`，没有个人预设路径或密钥。
 默认 Zotero 数据目录为当前用户的 `Zotero`，自定义数据目录可在配置中填写 `zotero_data_dir`。
 
-在 Zotero 的插件管理界面从文件安装 `app/addon/library-sync-0.2.0-beta.15.xpi`。仅安装 XPI 不包含本版 Python 后台变更（暂停/恢复增强、诊断与处置、期刊基础表都在后台）：面板会按能力握手检测旧后台并禁用相应入口、给出升级提示，不影响正在运行的任务；请同时更新 Windows 后台包。升级时保留原有 `data` 目录即可保留个人期刊覆盖表与问题台账。
+在 Zotero 的插件管理界面从文件安装 `app/addon/library-sync-0.2.0-beta.22.xpi`。仅安装 XPI 不包含本版 Python 后台变更（暂停/恢复增强、诊断与处置、期刊基础表都在后台）：面板会按能力握手检测旧后台并禁用相应入口、给出升级提示，不影响正在运行的任务；请同时更新 Windows 后台包。升级时保留原有 `data` 目录即可保留个人期刊覆盖表与问题台账。
 默认安装可自动定位；自定义安装需在插件设置中填写 `app` 与 `app/runtime/pythonw.exe`。
 已保存的旧插件路径优先于自动发现，迁移时应明确更新这两个路径。
 更新源为保留域名 `.invalid`；当前只支持手动更新，没有部署自动更新服务。
@@ -106,7 +119,7 @@ Library 中的 `resources/glossary.md` 初始是空术语表，不包含原作�
 文件 SHA-256；`source.sha256` 覆盖源码包文件；`SHA256SUMS.txt` 覆盖发行 ZIP/XPI。
 Windows 包另有 `app/FILES.json` 和 `bundle.sha256`。
 
-参考 [BUILD.md](BUILD.md)、[PRIVACY.md](PRIVACY.md)、[LICENSE_PENDING.md](LICENSE_PENDING.md)
+参考 [BUILD.md](BUILD.md)、[PRIVACY.md](PRIVACY.md)、[发行许可说明](DISTRIBUTION_LICENSE.md)
 及 [第三方对应源码获取指引](THIRD_PARTY_SOURCE_GUIDE.md)。
 
 ## 更换全文与模型参数

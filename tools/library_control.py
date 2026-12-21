@@ -1,4 +1,4 @@
-# Library Sync standalone export; LicensePending. See release/BUILD.md.
+# Library Sync standalone export; Original source MIT; bundled distribution AGPL. See release/DISTRIBUTION_LICENSE.md.
 from __future__ import annotations
 import copy
 import datetime as dt
@@ -99,10 +99,10 @@ def paper_outcome(paper):
         return 'paused'
     return 'failed'
 
-def _failed_reasons(paper):
+def paper_failure_reasons(paper):
     reasons = []
     if paper.get('exit_code') is not None and paper['exit_code'] != 0:
-        reasons.append(f"worker 退出码 {paper['exit_code']}")
+        reasons.append(f'worker 退出码 {paper['exit_code']}')
     qa = paper.get('qa', {})
     if isinstance(qa, dict) and qa.get('ok') is False:
         codes = sorted({str(e.get('code')) for e in qa.get('errors', []) if isinstance(e, dict) and e.get('code')})
@@ -134,7 +134,7 @@ def seal_pause(state, run):
             raise RuntimeError('Existing Note changed during run; refusing pause receipt')
         papers[paper['key']] = {'files': files, 'attachments': _attachment_set(snapshot, paper['key']), 'status': outcome}
         if outcome == 'failed':
-            failed.append({'key': paper['key'], 'citekey': paper.get('citekey', ''), 'reasons': _failed_reasons(paper)})
+            failed.append({'key': paper['key'], 'citekey': paper.get('citekey', ''), 'reasons': paper_failure_reasons(paper)})
     s.save_json(run / 'pause_receipt.json', {'schema': 2, 'run_id': state['id'], 'snapshot_sha256': s.sha256(run / 'snapshot.json'), 'papers': papers})
     state.update(status='paused', phase='paused', pause_reason='user_requested', pause_checkpoint=True)
     if failed:
@@ -180,11 +180,13 @@ def _recovery_candidate(runs, run_id):
 
 def prepare_recovery(client, run_id, attempt=None):
     s = _sync()
-    from library_resume import expected_note_hash, safe_path, verify_identity
+    from library_resume import expected_note_hash, resume_index_baseline, safe_path, verify_identity
     root = _root(run_id)
     state = _read(root / 'state.json')
     if state.get('id') != run_id or state.get('control_schema') != 1 or state.get('status') != 'blocked' or (state.get('monitor_done') is not True) or state.get('finalize_phase') or state.get('resume_of') or state.get('worker_resume_of'):
         raise RuntimeError('仅支持“已请求暂停但未生成暂停凭据”的原始受阻任务')
+    from library_issues import assert_automatic_allowed
+    assert_automatic_allowed(s.RUNS, state.get('papers', []))
     if not (root / 'pause_request.json').is_file():
         raise RuntimeError('该任务没有暂停请求记录，不能按遗留暂停恢复')
     if (root / 'pause_receipt.json').is_file():
@@ -204,26 +206,27 @@ def prepare_recovery(client, run_id, attempt=None):
     s.assert_unstaged()
     old_snapshot = _read(root / 'snapshot.json')
     guards = s.fingerprint([root / 'state.json', root / 'snapshot.json'])
-    owned = [safe_path(s.LIBRARY, f"papers/{p['citekey']}/{p['citekey']}_{suffix}.md") for p in papers for suffix in ('EN', 'MD', 'ZH', 'Note')]
+    owned = [safe_path(s.LIBRARY, f'papers/{p['citekey']}/{p['citekey']}_{suffix}.md') for p in papers for suffix in ('EN', 'MD', 'ZH', 'Note')]
     if set(baseline['owned']) != {str(p) for p in owned}:
         raise RuntimeError('历史所有权基线与当前条目不匹配')
-    s.assert_indexes(baseline['before_index'])
+    dirty = s.dirty_paths(s.LIBRARY)
+    baseline = resume_index_baseline(state, dirty, guards)
     items, frozen, protected, work, needs_action, evidence = ([], {}, {}, {}, {}, {})
     qa_frozen = state.get('qa_frozen', {})
     for paper in papers:
         if paper.get('status') != 'applied' or paper.get('blocked') or paper.get('redo_required'):
-            raise RuntimeError(f"{paper.get('citekey', paper['key'])} 附件准备当时未完成，不能跳过准备阶段恢复")
+            raise RuntimeError(f'{paper.get('citekey', paper['key'])} 附件准备当时未完成，不能跳过准备阶段恢复')
         family = client.parent_children(paper['key'])
         family_items = [family['parent'], *family['children']]
         verify_identity({'items': family_items}, [paper])
         attachments = _attachment_set({'items': family_items}, paper['key'])
         if attachments != _attachment_set(old_snapshot, paper['key']):
-            raise RuntimeError(f"{paper['citekey']} 附件记录或角色已变化；恢复不会生成新附件")
+            raise RuntimeError(f'{paper['citekey']} 附件记录或角色已变化；恢复不会生成新附件')
         if Path(client.file_path(paper['primary_key'])).resolve() != Path(paper['primary_pdf']).resolve():
             raise RuntimeError('正本路径已改变')
         s.assert_hashes({paper['primary_pdf']: paper['source_sha256']}, 'Recovery primary')
         current = s.paper_fingerprint(paper)
-        note = str(safe_path(s.LIBRARY, f"papers/{paper['citekey']}/{paper['citekey']}_Note.md"))
+        note = str(safe_path(s.LIBRARY, f'papers/{paper['citekey']}/{paper['citekey']}_Note.md'))
         expected_note = expected_note_hash(paper, baseline['before'], qa_frozen)
         if note in baseline['before'] and current[note] != expected_note:
             raise RuntimeError('Existing Note differs from its baseline; refusing recovery')
@@ -231,7 +234,7 @@ def prepare_recovery(client, run_id, attempt=None):
         run_outputs = sorted((str(p) for p in owned if p.parent.name == paper['citekey'] and current.get(str(p)) != baseline['before'].get(str(p))))
         outcome = paper_outcome(paper)
         if outcome == 'failed':
-            reasons = _failed_reasons(paper)
+            reasons = paper_failure_reasons(paper)
             if not reasons:
                 reasons = next((row.get('reasons') for row in state.get('pause_failed_papers', []) if row.get('key') == paper['key']), [])
             needs_action[paper['key']] = reasons or ['受阻时本篇未通过验收']
@@ -243,14 +246,14 @@ def prepare_recovery(client, run_id, attempt=None):
         evidence[paper['key']] = {'outcome': 'paused' if steps else 'completed', 'uncommitted_outputs': run_outputs}
         may_change = set()
         if {'qc', 'md', 'folders'} & set(steps):
-            may_change |= {str(s.LIBRARY / 'papers' / paper['citekey'] / f"{paper['citekey']}_{k}.md") for k in ('EN', 'MD')}
+            may_change |= {str(s.LIBRARY / 'papers' / paper['citekey'] / f'{paper['citekey']}_{k}.md') for k in ('EN', 'MD')}
         if 'zh' in steps:
-            may_change |= {str(s.LIBRARY / 'papers' / paper['citekey'] / f"{paper['citekey']}_ZH.md")}
+            may_change |= {str(s.LIBRARY / 'papers' / paper['citekey'] / f'{paper['citekey']}_ZH.md')}
         protected.update({name: digest for name, digest in current.items() if digest is not None and name not in may_change})
         if not steps:
             sealed = {name: digest for name, digest in qa_frozen.items() if Path(name).resolve().is_relative_to((s.LIBRARY / 'papers' / paper['citekey']).resolve())}
             if not sealed or any((current.get(name) != digest for name, digest in sealed.items())):
-                raise RuntimeError(f"{paper['citekey']} 当时已验收但当前字节与冻结凭据不一致；请人工核对")
+                raise RuntimeError(f'{paper['citekey']} 当时已验收但当前字节与冻结凭据不一致；请人工核对')
             paper['exit_code'] = 0
             frozen.update(s.validate_completed_paper(paper))
             if not paper['qa']['ok']:
@@ -259,21 +262,22 @@ def prepare_recovery(client, run_id, attempt=None):
         from model_api import validate_config
         needed = tuple((role for role in ('qc', 'zh') if any((role in steps for steps in work.values()))))
         validate_config(state['model_config'], require_credentials=bool(needed), required_roles=needed or ('qc', 'zh'))
-    dirty = s.dirty_paths(s.LIBRARY)
-    if any((x.startswith('indexes/') for x in dirty)):
-        raise RuntimeError('索引有用户修改，不覆盖')
+    s.assert_indexes(baseline['before_index'])
+    s.assert_unstaged()
     batch_changes = {p.relative_to(s.LIBRARY).as_posix() for p in owned if s.fingerprint([p]).get(str(p)) != baseline['before'].get(str(p))}
-    dirty = dirty - batch_changes | set(baseline['library_dirty'])
+    dirty = dirty - batch_changes - set(baseline['closeout_index_paths']) | set(baseline['library_dirty'])
     s.assert_hashes(guards, 'Original blocked records')
     return dict(original=state, papers=papers, owned=owned, baseline=baseline, snapshot=s.live_snapshot({'time': dt.datetime.now().isoformat(), 'items': items, 'collections': old_snapshot['collections']}), guards=guards, frozen=frozen, protected=protected, steps=work, needs_action=needs_action, evidence=evidence, recovery=True, dirty=dirty, tools_dirty=s.dirty_paths(s.state_repo()))
 
 def prepare_resume(client, run_id, attempt=None):
     s = _sync()
-    from library_resume import expected_note_hash, safe_path, verify_identity
+    from library_resume import expected_note_hash, resume_index_baseline, safe_path, verify_identity
     root = _root(run_id)
     state = _read(root / 'state.json')
     if state.get('id') != run_id or state.get('control_schema') != 1 or state.get('status') != 'paused' or (state.get('monitor_done') is not True) or state.get('finalize_phase'):
         raise RuntimeError('仅支持有完整安全暂停记录的任务；历史中断不能冒充安全暂停')
+    from library_issues import assert_automatic_allowed
+    assert_automatic_allowed(s.RUNS, state.get('papers', []))
     if state.get('controller') and s.progress.owner_matches(state['controller']):
         raise RuntimeError('原控制器尚未退出，请稍后继续')
     dispatch_file = root / 'resume_dispatch.json'
@@ -293,12 +297,13 @@ def prepare_resume(client, run_id, attempt=None):
     if len(keys) != len(papers) or keys != set(state['requested']) or keys != set(receipt['papers']):
         raise RuntimeError('暂停条目范围不完整或有重复')
     baseline = state['baseline']
-    owned = [safe_path(s.LIBRARY, f"papers/{p['citekey']}/{p['citekey']}_{suffix}.md") for p in papers for suffix in ('EN', 'MD', 'ZH', 'Note')]
+    owned = [safe_path(s.LIBRARY, f'papers/{p['citekey']}/{p['citekey']}_{suffix}.md') for p in papers for suffix in ('EN', 'MD', 'ZH', 'Note')]
     if baseline.get('schema') != 1 or set(baseline['owned']) != {str(p) for p in owned}:
         raise RuntimeError('暂停所有权基线不匹配')
     if not set(baseline['before']) <= set(baseline['owned']):
         raise RuntimeError('暂停所有权路径无效')
-    s.assert_indexes(baseline['before_index'])
+    dirty = s.dirty_paths(s.LIBRARY)
+    baseline = resume_index_baseline(state, dirty, guards)
     items, frozen, protected, work, needs_action = ([], {}, {}, {}, {})
     for paper in papers:
         if paper.get('status') != 'applied' or paper.get('blocked') or paper.get('redo_required'):
@@ -312,7 +317,7 @@ def prepare_resume(client, run_id, attempt=None):
                 raise RuntimeError('暂停凭据缺少有效的逐篇状态')
         current = s.paper_fingerprint(paper)
         if current != expected['files']:
-            raise RuntimeError(f"{paper['citekey']} 的暂停产物/正本有变化，保留改动并停止")
+            raise RuntimeError(f'{paper['citekey']} 的暂停产物/正本有变化，保留改动并停止')
         s.assert_hashes({paper['primary_pdf']: paper['source_sha256']}, 'Resume primary')
         family = client.parent_children(paper['key'])
         family_items = [family['parent'], *family['children']]
@@ -322,23 +327,30 @@ def prepare_resume(client, run_id, attempt=None):
             raise RuntimeError('附件记录或角色已变化；恢复不会生成新附件')
         if Path(client.file_path(paper['primary_key'])).resolve() != Path(paper['primary_pdf']).resolve():
             raise RuntimeError('正本路径已改变')
-        note = str(safe_path(s.LIBRARY, f"papers/{paper['citekey']}/{paper['citekey']}_Note.md"))
+        note = str(safe_path(s.LIBRARY, f'papers/{paper['citekey']}/{paper['citekey']}_Note.md'))
         expected_note = expected_note_hash(paper, baseline['before'], state.get('qa_frozen', {}))
         if note in baseline['before'] and current[note] != expected_note:
             raise RuntimeError('Existing Note differs from its source/pause receipt')
         items.extend(family_items)
         if outcome == 'failed':
-            reasons = _failed_reasons(paper)
+            reasons = paper_failure_reasons(paper)
             if not reasons:
                 reasons = next((row.get('reasons') for row in state.get('pause_failed_papers', []) if row.get('key') == paper['key']), [])
             needs_action[paper['key']] = reasons or ['暂停时本篇未通过验收']
             work[paper['key']] = []
             continue
-        steps = remaining_steps(paper)
+        if outcome == 'completed':
+            accepted = state.get('qa_frozen', {})
+            if paper_outcome(paper) != 'completed' or not current.items() <= accepted.items():
+                raise RuntimeError(f'{paper['citekey']} 的验收记录与暂停凭据不一致，请核对原任务。')
+            frozen.update(current)
+            steps = []
+        else:
+            steps = remaining_steps(paper)
         work[paper['key']] = steps
-        may_change = {str(s.LIBRARY / 'papers' / paper['citekey'] / f"{paper['citekey']}_{k}.md") for k in ('EN', 'MD')} if 'qc' in steps else set()
+        may_change = {str(s.LIBRARY / 'papers' / paper['citekey'] / f'{paper['citekey']}_{k}.md') for k in ('EN', 'MD')} if 'qc' in steps else set()
         protected.update({name: digest for name, digest in expected['files'].items() if digest is not None and name not in may_change})
-        if not steps:
+        if not steps and outcome != 'completed':
             paper['exit_code'] = 0
             frozen.update(s.validate_completed_paper(paper))
             if not paper['qa']['ok']:
@@ -347,11 +359,10 @@ def prepare_resume(client, run_id, attempt=None):
         from model_api import validate_config
         needed = tuple((role for role in ('qc', 'zh') if any((role in steps for steps in work.values()))))
         validate_config(state['model_config'], require_credentials=bool(needed), required_roles=needed or ('qc', 'zh'))
-    dirty = s.dirty_paths(s.LIBRARY)
-    if any((x.startswith('indexes/') for x in dirty)):
-        raise RuntimeError('索引有用户修改，不覆盖')
+    s.assert_indexes(baseline['before_index'])
+    s.assert_unstaged()
     batch_changes = {p.relative_to(s.LIBRARY).as_posix() for p in owned if s.fingerprint([p]).get(str(p)) != baseline['before'].get(str(p))}
-    dirty = dirty - batch_changes | set(baseline['library_dirty'])
+    dirty = dirty - batch_changes - set(baseline['closeout_index_paths']) | set(baseline['library_dirty'])
     s.assert_hashes(guards, 'Original pause records')
     return dict(original=state, papers=papers, owned=owned, baseline=baseline, snapshot=s.live_snapshot({'time': dt.datetime.now().isoformat(), 'items': items, 'collections': old_snapshot['collections']}), guards=guards, frozen=frozen, protected=protected, steps=work, needs_action=needs_action, dirty=dirty, tools_dirty=s.dirty_paths(s.state_repo()))
 
@@ -491,8 +502,6 @@ def resume_run(client, run_id, *, apply=False, attempt=None, finalize_only=False
             tools_dirty = p['tools_dirty']
             needs_rows = [{'key': paper['key'], 'citekey': paper.get('citekey', ''), 'reasons': p['needs_action'][paper['key']]} for paper in p['papers'] if paper['key'] in p.get('needs_action', {})]
             healthy = [paper for paper in p['papers'] if paper['key'] not in p.get('needs_action', {})]
-            healthy_cks = {paper['citekey'] for paper in healthy}
-            finalize_owned = [path for path in p['owned'] if path.parent.name in healthy_cks]
             state.update(papers=healthy, needs_action=needs_rows, requested=old['requested'], translate=old.get('translate', True), chunk_parallel=old['chunk_parallel'], workers=old.get('workers', 1), commit=commit, baseline=copy.deepcopy(p['baseline']), planned_papers=old.get('planned_papers', []), model_config=old.get('model_config'), deferred=list(old.get('deferred', [])), qa_frozen=p['frozen'], resume_steps=p['steps'], phase='workers')
             state['deferred'] = state['deferred'] + [{'key': row['key'], 'citekey': row['citekey'], 'blocked': row['reasons'] + ['已列入待处理清单；可在任务详情中选择处置动作']} for row in needs_rows]
             state['baseline']['library_dirty'] = sorted(p['dirty'])
@@ -513,11 +522,7 @@ def resume_run(client, run_id, *, apply=False, attempt=None, finalize_only=False
             checkpoint()
 
             def quarantine(paper, reasons):
-                paper['needs_action_reasons'] = reasons
-                state['needs_action'] = state.get('needs_action', []) + [{'key': paper['key'], 'citekey': paper.get('citekey', ''), 'reasons': reasons}]
-                state['deferred'] = state['deferred'] + [{'key': paper['key'], 'citekey': paper.get('citekey', ''), 'blocked': reasons + ['已列入待处理清单；可在任务详情中选择处置动作']}]
-                state['papers'] = [x for x in state['papers'] if x['key'] != paper['key']]
-                state['warnings'].append(f"{paper.get('citekey', paper['key'])} 未通过验收，转入待处理：" + '；'.join(reasons))
+                s.quarantine_paper(state, paper, reasons)
             for paper in list(state['papers']):
                 s.assert_hashes(p['protected'], 'Completed content')
                 steps = p['steps'][paper['key']]
@@ -545,7 +550,7 @@ def resume_run(client, run_id, *, apply=False, attempt=None, finalize_only=False
                         checkpoint()
                         continue
                     if paper['exit_code'] != 0:
-                        quarantine(paper, [f"恢复 worker 退出码 {paper['exit_code']}；请查看本篇日志", '已在待处理清单保留证据，未自动重试'])
+                        quarantine(paper, [f'恢复 worker 退出码 {paper['exit_code']}；请查看本篇日志', '已在待处理清单保留证据，未自动重试'])
                         checkpoint()
                         continue
                 paper['exit_code'] = 0
@@ -579,7 +584,9 @@ def resume_run(client, run_id, *, apply=False, attempt=None, finalize_only=False
                         raise RuntimeError('恢复期间附件记录已改变，未发布索引')
                     if Path(client.file_path(paper['primary_key'])).resolve() != Path(paper['primary_pdf']).resolve():
                         raise RuntimeError('恢复期间正本路径变化')
-            s.finalize(client, state, run, frozen=state['qa_frozen'], before_index=p['baseline']['before_index'], before=p['baseline']['before'], owned=finalize_owned, source_map=source_map, dirty=p['dirty'], commit=commit, env=env, checkpoint=checkpoint, verify_snapshot=verify_live, extra_guard=lambda: s.assert_hashes(p['guards'], 'Original pause records'))
+            healthy_cks = {paper['citekey'] for paper in state['papers']}
+            finalize_owned = [path for path in p['owned'] if path.parent.name in healthy_cks]
+            s.finalize(client, state, run, frozen=state['qa_frozen'], before_index=p['baseline']['before_index'], before=p['baseline']['before'], closeout_index_paths=p['baseline'].get('closeout_index_paths', []), owned=finalize_owned, source_map=source_map, dirty=p['dirty'], commit=commit, env=env, checkpoint=checkpoint, verify_snapshot=verify_live, extra_guard=lambda: s.assert_hashes(p['guards'], 'Original pause records'))
         except Exception as error:
             state.update(status='blocked', error=f'{type(error).__name__}: {error}')
             if not state['papers'] and (not state['requested']):
@@ -593,6 +600,8 @@ def resume_published(client, run_id, *, apply=False, attempt=None):
 
     def prepare():
         original = _read(root / 'state.json')
+        from library_issues import assert_automatic_allowed
+        assert_automatic_allowed(s.RUNS, original.get('papers', []))
         if original.get('id') != run_id or original.get('control_schema') != 1 or original.get('status') not in ('blocked', 'attention') or (not original.get('monitor_done')) or (not original.get('baseline')) or (not original.get('published_indexes')) or (original.get('finalize_phase') not in ('indexes_published', 'library_commit_started', 'finalized')) or (not isinstance(original.get('finalize', {}).get('commit_paths'), list)):
             raise RuntimeError('缺少完整索引发布/提交意图凭据，不能自动恢复')
         if original.get('controller') and s.progress.owner_matches(original['controller']):
@@ -603,7 +612,9 @@ def resume_published(client, run_id, *, apply=False, attempt=None):
         s.assert_idle()
         before_hash = s.sha256(root / 'state.json')
         papers = copy.deepcopy(original['papers'])
-        if not papers or {p['key'] for p in papers} != set(original['requested']):
+        passed_keys = {p['key'] for p in papers}
+        held_keys = {r['key'] for r in original.get('needs_action', [])}
+        if not papers or len(passed_keys) != len(papers) or passed_keys & held_keys or (passed_keys | held_keys != set(original['requested'])):
             raise RuntimeError('收尾条目范围不完整')
         frozen = {}
         source_map = {}
@@ -622,7 +633,8 @@ def resume_published(client, run_id, *, apply=False, attempt=None):
             raise RuntimeError('已验收产物在索引发布后变化，保留用户修改并停止')
         published = original['published_indexes']
         s.assert_indexes(published)
-        allowed = {Path(name).relative_to(s.LIBRARY).as_posix() for name in original['baseline']['owned']}
+        owned = {str(s.LIBRARY / 'papers' / p['citekey'] / f'{p['citekey']}_{suffix}.md') for p in papers for suffix in ('EN', 'MD', 'ZH', 'Note')}
+        allowed = {Path(name).relative_to(s.LIBRARY).as_posix() for name in original['baseline']['owned'] if name in owned}
         allowed |= {Path(name).relative_to(s.LIBRARY).as_posix() for name in published}
         selected = original['finalize']['commit_paths']
         if len(selected) != len(set(selected)) or not set(selected) <= allowed:
@@ -668,7 +680,7 @@ def resume_published(client, run_id, *, apply=False, attempt=None):
             dispatch = _read(root / 'resume_dispatch.json')
             if dispatch.get('source_sha256') != before_hash:
                 raise RuntimeError('恢复派发后原收尾记录变化')
-            for name in ('baseline', 'translate', 'model_config', 'chunk_parallel', 'requested', 'deferred', 'commit', 'finalize'):
+            for name in ('baseline', 'translate', 'model_config', 'chunk_parallel', 'requested', 'deferred', 'needs_action', 'commit', 'finalize'):
                 if name in original:
                     state[name] = copy.deepcopy(original[name])
             state.update(papers=papers, qa_frozen=frozen, published_indexes=published, finalize_phase='indexes_published')

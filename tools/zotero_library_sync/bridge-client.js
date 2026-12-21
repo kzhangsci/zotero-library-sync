@@ -4,21 +4,14 @@ var LibrarySyncBridge = (() => {
   const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   const ITEM_KEY = /^[A-Z0-9]{8}$/;
   const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
-  const PROVIDERS = ["glm", "deepseek", "tongji", "zcode"];
-  // Providers that accept a stored API key. zcode is the local-login provider:
-  // it stores no key here and (since beta.14) the new backend honestly has no
-  // callable CLI route for it; old beta.13 backends keep their legacy behavior.
-  const KEY_PROVIDERS = ["glm", "deepseek", "tongji"];
-  const ZCODE_MODELS = ["glm-5.3", "glm-5.3-flash"];
-  const ZCODE_PLANS = ["coding", "start"];
-  const ZCODE_EFFORTS = ["default", "low", "high", "max"];
+  const PROVIDERS = ["glm", "deepseek", "tongji"];
   const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,255}$/;
   const EFFORT = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
   const EXTENDED = ["base_url", "models_url", "protocol", "thinking", "extra_body", "endpoint_confirmed"];
   // Single version source for the diagnostics header; the packaged ?v= strings,
   // manifest version and dialog URL are all validated against it by the Python
   // build, which refuses to produce a package on any drift.
-  const VERSION = "0.2.0-beta.15";
+  const VERSION = "0.2.0-beta.22";
   class SafeError extends Error {
     constructor(code, message, details = {}) {
       super(message); this.name = "SafeError"; this.code = code;
@@ -39,7 +32,21 @@ var LibrarySyncBridge = (() => {
     if (!Number.isInteger(x) || x < min || x > max) fail("INPUT", `${label}须为 ${min}–${max} 的整数。`);
     return x;
   }
+  function joinPath(root, ...parts) {
+    const separator = root.startsWith("/") ? "/" : "\\";
+    return [root.replace(/[\\/]+$/, ""), ...parts].join(separator);
+  }
   function paths(value) {
+    if (typeof value?.repo === "string" && value.repo.trim().startsWith("/")) {
+      const repo = value.repo.trim().replace(/\/+$/, "");
+      const pythonw = String(value.pythonw || "").trim();
+      const clean = p => p.startsWith("/") && !p.startsWith("//") && !/[\x00-\x1f]/.test(p)
+        && !p.split("/").some(part => part === "." || part === "..");
+      if (!clean(repo) || !clean(pythonw) || !/\/python(?:3(?:\.13)?)?$/.test(pythonw)) {
+        fail("PATH", "请输入 macOS 本地绝对路径，Python 路径须指向 python3 或 python3.13。不要输入命令。");
+      }
+      return {repo, pythonw};
+    }
     const absolute = /^[A-Za-z]:\\/;
     const clean = p => typeof p === "string" && absolute.test(p) &&
       !/[\x00-\x1f"<>|?*]/.test(p) && !p.slice(2).includes(":") &&
@@ -75,8 +82,7 @@ var LibrarySyncBridge = (() => {
     // set — distinct from its official default (GLM 5.3 default max) and its
     // maximum. Tongji has no thinking parameter; its effort default is the
     // documented "high". Existing saved selections are never migrated.
-    if (!PROVIDERS.includes(provider)) fail("INPUT", "Provider / Key 来源须为 glm、deepseek、tongji 或 zcode；API 地址可另行自填。");
-    if (provider === "zcode") return { provider, plan: "coding", model: "", reasoning_effort: "high", timeout: 1500, max_tokens: 128000 };
+    if (!PROVIDERS.includes(provider)) fail("INPUT", "Provider / Key 来源须为 glm、deepseek 或 tongji；API 地址可另行自填。");
     if (provider === "tongji") return { provider, model: "", reasoning_effort: "high", timeout: 1500, max_tokens: 32768,
       base_url: "https://agi.tongji.edu.cn/v1", models_url: "https://agi.tongji.edu.cn/v1/models",
       protocol: "openai_chat_completions", thinking: "default", extra_body: {}, endpoint_confirmed: false };
@@ -96,16 +102,14 @@ var LibrarySyncBridge = (() => {
     return profileDefaults(provider);
   }
   // Defensive input limits, not a statement of any model's output capability.
-  function tokenInputLimit(provider) { return provider === "glm" ? 131072 : provider === "tongji" ? 1048576 : provider === "zcode" ? 128000 : 393216; }
-  // Built-in habit templates. Their names recall how ZCode / DeepSeek Harness
-  // (dsh) are commonly used, but this adapter never reads those clients'
-  // files, live settings or credentials, and never claims to import them.
+  function tokenInputLimit(provider) { return provider === "glm" ? 131072 : provider === "tongji" ? 1048576 : 393216; }
+  // Preset IDs are stable so older saved UI choices still load.
   function habitPresets() {
     return [
-      { id: "zcode-main", label: "内置预设 · GLM-5.2 · max（仿 ZCode 习惯）", provider: "glm", model: "glm-5.2", effort: "max",
-        note: "插件内置模板：GLM-5.2 / max，命名参考 ZCode CLI 的常见默认用法；不读取、不同步 ZCode 客户端配置或凭据，也不代表客户端当前配置，请按自身情况确认。" },
-      { id: "zcode-glm53", label: "内置预设 · GLM-5.3 · max（仿 ZCode 习惯）", provider: "glm", model: "glm-5.3", effort: "max",
-        note: "插件内置模板：GLM-5.3 / max，命名参考 ZCode CLI 的常见用法；不读取、不同步 ZCode 客户端配置或凭据，也不代表客户端当前配置，请按自身情况确认。" },
+      { id: "zcode-main", label: "内置预设 · GLM-5.2 · max", provider: "glm", model: "glm-5.2", effort: "max",
+        note: "插件内置模板：GLM-5.2 / max，仅在点击应用后填入当前角色的草稿。" },
+      { id: "zcode-glm53", label: "内置预设 · GLM-5.3 · max", provider: "glm", model: "glm-5.3", effort: "max",
+        note: "插件内置模板：GLM-5.3 / max，仅在点击应用后填入当前角色的草稿。" },
       { id: "dsh", label: "内置预设 · deepseek-flash · max（仿 dsh 习惯）", provider: "deepseek", model: "deepseek-flash", effort: "max",
         note: "插件内置模板：deepseek-flash / max，命名参考 DeepSeek Harness（dsh）的常见用法；不读取、不同步 dsh 客户端配置或凭据，也不代表客户端当前配置，请按自身情况确认。" }
     ];
@@ -117,7 +121,6 @@ var LibrarySyncBridge = (() => {
       reasoning_effort: preset.effort, thinking: "enabled" };
   }
   function endpointKind(value) {
-    if (value?.provider === "zcode") return "zcode";
     if (value?.protocol !== "openai_chat_completions" || !PROVIDERS.includes(value?.provider)) return "custom";
     // Match the backend catalog scope: even an official base with a nondefault
     // listing URL is custom, and cannot inherit official model capabilities.
@@ -138,7 +141,7 @@ var LibrarySyncBridge = (() => {
   }
   function catalogEndpointKind(value) {
     const kind = endpointKind(value);
-    return ["custom", "tongji", "zcode"].includes(kind) ? kind : kind === "glm_coding_plan" ? "coding_plan" : "standard";
+    return ["custom", "tongji"].includes(kind) ? kind : kind === "glm_coding_plan" ? "coding_plan" : "standard";
   }
   function endpointSignature(value) {
     return JSON.stringify([String(value?.base_url || "").trim().replace(/\/+$/, ""),
@@ -162,8 +165,9 @@ var LibrarySyncBridge = (() => {
     const seed = (models, details, endpointKindLabel, notice) => ({ provider, models, source: "bundled_catalog",
       fetched_at: null, endpoint_kind: endpointKindLabel, notice, details });
     if (provider === "glm" && kind === "glm_coding_plan") {
-      return seed(["glm-5.3", "glm-5.3-flash"],
-        Object.fromEntries(["glm-5.3", "glm-5.3-flash"].map(id => [id, { ...GLM_53_DETAIL }])), "coding_plan",
+      return seed(["glm-5.4", "glm-5.3", "glm-5.3-flash"],
+        { "glm-5.4": { context_window: 1048576, max_output_tokens: 131072 },
+          "glm-5.3": { ...GLM_53_DETAIL }, "glm-5.3-flash": { ...GLM_53_DETAIL } }, "coding_plan",
         "内置官方文档候选（离线快照，不是账号可用清单）；联网获取后替换，失败时保留。");
     }
     if (provider === "glm" && kind === "glm_standard") {
@@ -190,7 +194,7 @@ var LibrarySyncBridge = (() => {
           "MiMo-V2.6-Flash": { effort_levels: ["none", "high"], default_effort: "high" } }, "tongji",
         "内置同济模型文档候选（离线快照，不是账号可用清单）；实际名单与权限以校内 API 列表为准。");
     }
-    return null; // Custom URLs and the zcode login never get official seeds.
+    return null; // Custom URLs never get official seeds.
   }
   function modelDetails(value, choices) {
     const name = String(value?.model || "").trim(), kind = endpointKind(value);
@@ -204,7 +208,6 @@ var LibrarySyncBridge = (() => {
       if (choices.reference !== undefined && choices.reference !== value.models_url) return null;
       if (kind === "custom" && (value.endpoint_confirmed !== true || !value.models_url || choices.reference !== value.models_url)) return null;
     } else return null;
-    if (kind === "glm_coding_plan" && !["glm-5.3", "glm-5.3-flash"].includes(name)) return null;
     return Object.hasOwn(choices.details || {}, name) ? choices.details[name] : null;
   }
   function modelMaximum(value, choices) {
@@ -241,11 +244,6 @@ var LibrarySyncBridge = (() => {
     // every other option in the pickers remains available.
     if (!PROVIDERS.includes(value?.provider)) return null;
     const name = String(value?.model || "").trim(), kind = endpointKind(value);
-    if (value.provider === "zcode") {
-      // The provider has no callable route: recommending parameters for it
-      // would imply it can run. Draft fields stay editable by hand.
-      return null;
-    }
     const knownGLM = kind === "glm_standard" && ["glm-5.2", "glm-5.3", "glm-5.3-flash", "glm-5.3-flashx", "glm-5.3-flashx-legal"].includes(name);
     const knownDS = kind === "deepseek" && ["deepseek-flash", "deepseek-v4-pro"].includes(name);
     const knownTongji = kind === "tongji" && Object.hasOwn(TONGJI_EFFORT_LEVELS, name);
@@ -267,17 +265,6 @@ var LibrarySyncBridge = (() => {
   }
   function modelParameterHelp(value, choices) {
     const p = value?.provider, name = String(value?.model || "").trim(), kind = endpointKind(value);
-    if (p === "zcode") {
-      const plan = value.plan === "start" ? "start" : "coding";
-      return { thinking: "ZCode 登录不发送 thinking；新版后台已停用该直连，思考参数仅在旧版后台（beta.13）按其原行为生效。",
-        effort: "新版后台已停用 ZCode 本机登录直连，推理档位不再下发给任何 CLI 进程；草稿档位仍可编辑并随配置保存，便于日后迁移或新版后台恢复支持。default 表示不指定，不是最低档。",
-        tokens: "输出上限由 ZCode 管理（本机 CLI 的 GLM-5.3 系列为 128000）；此处数值仅作记录，插件不能控制实际输出长度。",
-        effortLevels: ["default", "low", "high", "max"], defaultEffort: "",
-        endpointHelp: plan === "start"
-          ? "ZCode 登录 · Start Plan：本插件没有可调用的 Start Plan 路由（未实现官方 Start 调用，也不自建私有 OAuth 适配，不会改走 Coding Plan）；新版后台会明确禁用测试、列表与保存。请改选 API Key 服务商。"
-          : "ZCode 登录 · Coding Plan：beta.14 起新版后台不再经本机 CLI 直连执行（不复制本机 ZCode 凭据、不启动无头进程），测试与保存会被明确禁用并说明原因；旧版后台（beta.13 及更早）的该调用会复制本机完整凭据，插件同样不再发送。请优先改用 API Key 服务商（例如 GLM Coding Plan 端点 + API Key）。",
-        maximum: null, recommended: null };
-    }
     const glm53 = kind === "glm_standard" && ["glm-5.3", "glm-5.3-flash", "glm-5.3-flashx", "glm-5.3-flashx-legal"].includes(name);
     const glm52 = kind === "glm_standard" && name === "glm-5.2";
     const deepseek = kind === "deepseek" && ["deepseek-flash", "deepseek-v4-pro"].includes(name);
@@ -327,12 +314,10 @@ var LibrarySyncBridge = (() => {
       "获取列表不会覆盖当前参数；按最高值填写后仍需保存。";
     const endpointHelp = p === "tongji"
       ? "同济校内 API 使用独立 Key 和校内模型 ID，保留大小写；需具备相应网络和账户权限。模型列表可能包含 embedding 等非对话模型，请选择支持 Chat Completions 的模型用于 QC / ZH。连接失败不会自动换用其他服务。"
-      : p === "zcode"
-      ? "ZCode 登录：显式选择 Coding Plan 或 Start Plan 订阅服务商；Start Plan 以本机 CLI 实际支持为准，不支持时明确禁用。每次调用启动一个无头 ZCode 进程，速度明显慢于直连 API。"
       : p === "glm"
       ? kind === "glm_coding_plan"
-        ? "当前为 GLM Coding Plan 端点：仅采用对应 overview 的 glm-5.3 / glm-5.3-flash 清单，不含 FlashX；同名展示不证明底层模型相同，能力须以此端点元数据为准。"
-        : "GLM 通用 API 与 Coding Plan 的支持清单不同；Coding Plan 使用独立地址和对应 overview，同名展示不证明底层模型相同。"
+        ? "当前为 GLM Coding Plan 端点：候选取自智谱套餐文档；实际权限及额度归属以服务商为准。"
+        : "此处显示当前 API 地址的目录。智谱目前将 GLM-5.4 列在 Coding Plan，通用 API 的模型以该端点开放情况为准。"
       : "模型展示名 / 服务版本与 API ID 分开；请求始终使用 API ID。";
     return { thinking, effort, tokens, effortLevels, defaultEffort, endpointHelp,
       maximum: modelMaximum(value, choices), recommended: modelRecommended(value, choices) };
@@ -376,19 +361,7 @@ var LibrarySyncBridge = (() => {
       timeout: integer(value.timeout ?? 1500, 1, 1500, "timeout"),
       max_tokens: integer(value.max_tokens ?? 32768, 1, tokenInputLimit(value.provider), "max_tokens") };
     if (empty) result.model = "";
-    if (result.provider === "zcode") {
-      // The CLI adapter has no endpoint URL and one model set per subscription;
-      // anything else would be silently ignored at call time. The plan is an
-      // explicit routing choice; "coding" is the only default, and historical
-      // zcode profiles migrate to it (they always ran the bigmodel Coding Plan).
-      if (EXTENDED.some(k => Object.hasOwn(value, k))) fail("INPUT", "ZCode 登录不使用 API 地址、协议或附加参数；请改选其它服务商自填地址。");
-      const plan = value.plan === undefined ? "coding" : value.plan;
-      if (!ZCODE_PLANS.includes(plan)) fail("INPUT", "ZCode 订阅须为 coding（Coding Plan）或 start（Start Plan）。");
-      if (!ZCODE_EFFORTS.includes(result.reasoning_effort)) fail("INPUT", "ZCode 登录支持 default / low / high / max 推理档。");
-      if (result.model && !ZCODE_MODELS.includes(result.model)) fail("INPUT", "ZCode 登录当前支持 glm-5.3 与 glm-5.3-flash。");
-      return { ...result, plan };
-    }
-    if (value.plan !== undefined) fail("INPUT", "订阅（plan）仅适用于 zcode 登录；API Key 服务商没有此字段。");
+    if (value.plan !== undefined) fail("INPUT", "API Key 配置不支持订阅字段 plan。");
     if (!EXTENDED.some(k => Object.hasOwn(value, k))) return result;
     const d = hydrationDefaults(result.provider);
     if ((value.protocol ?? d.protocol) !== d.protocol) fail("INPUT", "当前支持 openai_chat_completions；Responses / Anthropic 需要独立适配，不能仅更改名称或 URL。");
@@ -431,7 +404,6 @@ var LibrarySyncBridge = (() => {
     if (!object(value) || typeof value.configured !== "boolean" || !object(value.credentials) ||
         !["glm", "deepseek"].every(p => typeof value.credentials[p] === "boolean") ||
         value.credentials.tongji !== undefined && typeof value.credentials.tongji !== "boolean" ||
-        value.credentials.zcode !== undefined && typeof value.credentials.zcode !== "boolean" ||
         !(value.config === null && !value.configured || object(value.config) && value.config.schema === 1)) {
       fail("PROTOCOL", "bridge 配置响应格式不符。");
     }
@@ -441,6 +413,11 @@ var LibrarySyncBridge = (() => {
     for (const phase of ["qc", "zh"]) {
       if (value.config === null) break;
       const row = value.config[phase];
+      if (object(row) && row.provider === "zcode") {
+        // Historic settings are readable, but can only be replaced by an explicit user choice.
+        result[phase] = { provider: "zcode", model: String(row.model || "").slice(0, 256) };
+        continue;
+      }
       if (!object(row) || !PROVIDERS.includes(row.provider) || !EFFORT.test(row.reasoning_effort) ||
           typeof row.model !== "string" || !Number.isInteger(row.timeout) || !Number.isInteger(row.max_tokens)) {
         fail("PROTOCOL", "bridge 模型配置响应格式不符。");
@@ -448,11 +425,7 @@ var LibrarySyncBridge = (() => {
       result[phase] = profile(row, true);
     }
     return { configured: value.configured, config: result,
-      credentials: { glm: value.credentials.glm, deepseek: value.credentials.deepseek, tongji: value.credentials.tongji === true,
-        ...(value.credentials.zcode !== undefined ? { zcode: value.credentials.zcode === true } : {}) },
-      // Sanitized ZCode subscription support facts; the controller re-bounds
-      // every field before use. Absent on old bridges (capability-gated).
-      ...(value.zcodePlans !== undefined ? { zcodePlans: value.zcodePlans } : {}) };
+      credentials: { glm: value.credentials.glm, deepseek: value.credentials.deepseek, tongji: value.credentials.tongji === true } };
   }
   function status(value) {
     if (!object(value) || typeof value.active !== "boolean" ||
@@ -491,7 +464,7 @@ var LibrarySyncBridge = (() => {
         (path.startsWith("/v1/status/") && RUN_ID.test(path.slice(11))) ||
         (path.startsWith("/v1/operations/") && UUID.test(path.slice(15))) ||
         (diagnosisPath && diagnosisPath.length === 2 && RUN_ID.test(diagnosisPath[0]) && ITEM_KEY.test(diagnosisPath[1]))
-      : method === "POST" && ["/v1/config", "/v1/keys", "/v1/mineru", "/v1/credentials/reveal", "/v1/test", "/v1/models", "/v1/preview", "/v1/preview/rebind", "/v1/start", "/v1/pause", "/v1/resume", "/v1/resume/preview", "/v1/recovery", "/v1/diagnosis", "/v1/remedy", "/v1/acronyms"].includes(path);
+      : method === "POST" && ["/v1/config", "/v1/keys", "/v1/mineru", "/v1/credentials/reveal", "/v1/test", "/v1/models", "/v1/preview", "/v1/preview/rebind", "/v1/start", "/v1/pause", "/v1/resume", "/v1/resume/preview", "/v1/recovery", "/v1/diagnosis", "/v1/remedy", "/v1/paper-review", "/v1/acronyms"].includes(path);
     if (!allowed) fail("ROUTE", "拒绝协议以外的 bridge 请求。");
   }
   function selections(value) {
@@ -503,7 +476,7 @@ var LibrarySyncBridge = (() => {
     }
     return value.map(({ key, include, translate }) => ({ key, include, translate }));
   }
-  function keyUpdates(keys, providers = KEY_PROVIDERS) {
+  function keyUpdates(keys, providers = PROVIDERS) {
     if (!object(keys) || Object.keys(keys).some(p => !providers.includes(p))) fail("INPUT", "密钥字段无效。");
     const sanitized = {};
     for (const p of providers) {
@@ -667,7 +640,7 @@ var LibrarySyncBridge = (() => {
       this.ensureOpen();
       const p = paths(this.getPaths());
       let data;
-      try { data = await this.io.readJSON(p.repo + "\\.secrets\\plugin_bridge.json"); }
+      try { data = await this.io.readJSON(joinPath(p.repo, ".secrets", "plugin_bridge.json")); }
       catch (e) {
         this.ensureOpen();
         if (e?.code === "MISSING") fail("MISSING", "尚无 bridge 连接文件。请点击“连接 / 启动服务”。");
@@ -742,13 +715,14 @@ var LibrarySyncBridge = (() => {
       }
       if (this.closed) fail("CLOSED", "面板已关闭。");
       const p = paths(this.getPaths());
-      try { await this.io.launch(p.pythonw, [p.repo + "\\tools\\library_plugin_bridge.py", "--serve", "--apply"]); }
+      try { await this.io.launch(p.pythonw, [joinPath(p.repo, "tools", "library_plugin_bridge.py"), "--serve", "--apply"]); }
       catch (e) {
         if (e instanceof SafeError && e.code === "PATH") throw e;
-        fail("LAUNCH", "无法启动本机后台程序。请核对程序目录、pythonw.exe 和启动权限；XPI 仅包含插件界面。");
+        fail("LAUNCH", "无法启动本机后台程序。请核对程序目录、Python 程序和启动权限；XPI 仅包含插件界面。");
       }
       // Launch is not success. Confirm a live, authenticated status endpoint.
-      for (let attempt = 0; attempt < 8; attempt++) {
+      const deadline = Date.now() + 30000;
+      for (let attempt = 0; attempt < 60 && Date.now() < deadline; attempt++) {
         if (this.closed) fail("CLOSED", "面板已关闭；已启动的服务仍独立运行。");
         await this.io.sleep(500);
         this.session = null;
@@ -794,7 +768,7 @@ var LibrarySyncBridge = (() => {
       return mineruStatus(await this.request("POST", "/v1/mineru", { key }));
     }
     async revealKey(provider) {
-      if (![...KEY_PROVIDERS, "mineru"].includes(provider)) fail("INPUT", "不支持的密钥类型；ZCode 登录不保存可显示的密钥。");
+      if (![...PROVIDERS, "mineru"].includes(provider)) fail("INPUT", "不支持的密钥类型。");
       try {
         const value = await this.request("POST", "/v1/credentials/reveal", { provider, confirm: true });
         this.ensureOpen();
@@ -898,6 +872,11 @@ var LibrarySyncBridge = (() => {
       }
       return diagnosisResult(await this.request("GET", `/v1/diagnosis/${runId}/${key}`));
     }
+    paperReview(runId, key, kind, options) {
+      if (!RUN_ID.test(runId) || !ITEM_KEY.test(key) || !["view", "turn", "task", "discuss"].includes(kind)) fail("INPUT", "审阅任务无效。");
+      const body = { ...options, run_id: runId, key, kind };
+      return kind === "view" ? this.request("POST", "/v1/paper-review", body) : this.operationRequest("/v1/paper-review", body);
+    }
     remedySubmit(runId, key, action, { confirm = false, params = {}, token = "" } = {}) {
       if (typeof runId !== "string" || !RUN_ID.test(runId) || typeof key !== "string" || !ITEM_KEY.test(key) ||
           typeof action !== "string" || !/^[a-z_]{1,32}$/.test(action) || typeof confirm !== "boolean" ||
@@ -920,9 +899,9 @@ var LibrarySyncBridge = (() => {
     }
     close() { this.closed = true; this.session = null; this.sensitive.clear(); this.revealedSensitive.clear(); }
   }
-  return { Client, SafeError, errorCategory, selections, paths, descriptor, config, defaults, profile, profileDefaults, hydrationDefaults, tokenInputLimit,
+  return { Client, SafeError, joinPath, errorCategory, selections, paths, descriptor, config, defaults, profile, profileDefaults, hydrationDefaults, tokenInputLimit,
     habitPresets, habitPreset, modelParameterHelp, modelMaximum, modelRecommended, recommendedEffort, modelDetails, endpointKind, catalogEndpointKind, endpointSignature, publicModelDocs,
-    bundledCatalog, GLM_STANDARD_CANDIDATES, ZCODE_PLANS, ZCODE_EFFORTS,
+    bundledCatalog, GLM_STANDARD_CANDIDATES,
     previewBody, model, keyUpdates, modelChoices, testResult, diagnosisResult, remedyResult, acronymResult, UUID, ITEM_KEY, RUN_ID, VERSION };
 })();
 if (typeof module !== "undefined") module.exports = LibrarySyncBridge;
