@@ -130,6 +130,96 @@ class RemedyFixture(unittest.TestCase):
         return {p.name: s.sha256(p) for p in sorted(folder.glob("*.md"))}
 
 
+class ReadingMaintenanceTests(RemedyFixture):
+    def maintain(self):
+        return remedy.remedy(self.client, self.runs, self.run_id, KEY, "manual_maintain",
+                             {"accept_manual": True}, confirm=True)
+
+    def test_manual_preserves_edits_blocks_workers_and_undo_restores_state(self):
+        import library_issues as issues
+        self.freeze_state()
+        folder = self.lib / "papers" / CK
+        with (folder / f"{CK}_ZH.md").open("a", encoding="utf-8") as f:
+            f.write("\n我的正文修订和批注\n![[my-shot.png]]\n")
+        (folder / "my-shot.png").write_bytes(b"my screenshot")
+        before = s.paper_fingerprint(self.paper)
+        with patch.object(s, "validate_completed_paper", side_effect=AssertionError("manual must not QA")):
+            preview = remedy.remedy(self.client, self.runs, self.run_id, KEY, "manual_maintain")
+            self.assertTrue(preview["preview"])
+            with self.assertRaisesRegex(RuntimeError, "明确确认"):
+                remedy.remedy(self.client, self.runs, self.run_id, KEY, "manual_maintain", confirm=True)
+            self.assertTrue(self.maintain()["ok"])
+        self.assertEqual(before, s.paper_fingerprint(self.paper))
+        self.worker.assert_not_called()
+        for action in ("repair_zh", "retranslate_zh", "reparse_source", "recheck", "adopt_existing"):
+            with self.assertRaisesRegex(RuntimeError, "人工维护"):
+                remedy.remedy(self.client, self.runs, self.run_id, KEY, action)
+        value = remedy.diagnose(self.runs, self.run_id, KEY)
+        self.assertFalse(value["accepted"])
+        self.assertIsNone(value["qa"])
+        self.assertIn("人工维护", value["content_status"])
+        with self.assertRaisesRegex(RuntimeError, "人工维护"):
+            issues.assert_automatic_allowed(self.runs, [self.paper])
+        ledger = issues.load(self.runs)
+        issues.record_result(ledger, {"id": "old", "status": "blocked", "requested": [KEY], "papers": [self.paper]})
+        self.assertEqual(ledger["items"][KEY]["status"], "manual")
+        remedy.remedy(self.client, self.runs, self.run_id, KEY, "undo", confirm=True)
+        self.assertEqual(issues.load(self.runs)["items"][KEY]["status"], "incomplete")
+        self.assertEqual(before, s.paper_fingerprint(self.paper))
+
+    def test_manual_cannot_bypass_source_identity(self):
+        self.freeze_state()
+        self.primary.write_bytes(b"changed source")
+        with self.assertRaises(RuntimeError):
+            self.maintain()
+        self.worker.assert_not_called()
+
+    def setup_index_worker(self):
+        self.client.stable_snapshot.return_value = {"items": [self.family_parent, self.attachment], "collections": []}
+        self.stack.enter_context(patch.object(s, "assert_unstaged"))
+        self.stack.enter_context(patch.object(s, "dirty_paths", return_value=set()))
+        def indexes(args, log, env, **kwargs):
+            self.assertEqual(args[:2], ["--steps", "indexes"])
+            self.assertNotIn("library_root", kwargs)
+            target = kwargs["index_output"]
+            (target / "status.csv").write_text("citekey,pdf,full,note,zh\n" + CK + ",True,True,True,True\n", encoding="utf-8")
+            return 0
+        self.worker.side_effect = indexes
+
+    def test_individual_closeout_uses_real_finalizer_only_indexes(self):
+        import library_issues as issues
+        state, _ = self.freeze_state()
+        state["papers"].append({"key": "ZZZZ2345", "qa": {"ok": False}, "exit_code": 1})
+        s.save_json(self.run_dir / "state.json", state)
+        before = s.paper_fingerprint(self.paper)
+        self.setup_index_worker()
+        with patch.object(s, "scoped_commit", side_effect=AssertionError("no commit")):
+            result = remedy.remedy(self.client, self.runs, self.run_id, KEY, "finalize_paper", confirm=True)
+        self.assertTrue(result["ok"])
+        self.assertEqual(self.worker.call_count, 2)
+        self.assertEqual(before, s.paper_fingerprint(self.paper))
+        ledger = issues.load(self.runs)
+        self.assertEqual(ledger["items"][KEY]["status"], "complete")
+        self.assertEqual(ledger["items"][KEY]["evidence"]["sync_status"], "indexed")
+        self.assertNotIn("ZZZZ2345", ledger["items"])
+        self.assertEqual(json.loads((self.run_dir / "state.json").read_text(encoding="utf-8")), state)
+
+    def test_manual_closeout_never_claims_machine_qa_and_failure_is_not_complete(self):
+        import library_issues as issues
+        self.freeze_state()
+        self.maintain()
+        self.setup_index_worker()
+        with patch.object(s, "validate_completed_paper", side_effect=AssertionError("no QA")):
+            result = remedy.remedy(self.client, self.runs, self.run_id, KEY, "finalize_paper", confirm=True)
+        saved = json.loads((self.runs / result["index_run"] / "closeout_state.json").read_text(encoding="utf-8"))
+        self.assertIsNone(saved["papers"][0]["qa"])
+        self.assertEqual(issues.load(self.runs)["items"][KEY]["status"], "manual")
+        self.worker.side_effect = lambda *a, **kw: 1
+        with self.assertRaisesRegex(RuntimeError, "索引步骤失败"):
+            remedy.remedy(self.client, self.runs, self.run_id, KEY, "finalize_paper", confirm=True)
+        self.assertEqual(issues.load(self.runs)["items"][KEY]["status"], "manual")
+
+
 class DiagnoseTests(RemedyFixture):
     def test_diagnosis_is_bounded_and_translates_codes(self):
         _, paper = self.freeze_state()
@@ -195,7 +285,7 @@ class DiagnoseTests(RemedyFixture):
         result = remedy.remedy(self.client, self.runs, self.run_id, KEY, "adopt_existing", confirm=True)
         self.assertTrue(result["ok"], result)
         import library_issues
-        self.assertEqual(library_issues.load(self.runs)["items"][KEY]["status"], "complete")
+        self.assertEqual(library_issues.load(self.runs)["items"][KEY]["status"], "incomplete")
 
 
 class WorkerActionTests(RemedyFixture):
@@ -269,7 +359,7 @@ class WorkerActionTests(RemedyFixture):
         self.assertEqual((live / f"{CK}_Note.md").read_bytes(), note_before)
         self.assertTrue(Path(result["backup"]).is_dir())
         import library_issues
-        self.assertEqual(library_issues.load(self.runs)["items"][KEY]["status"], "complete")
+        self.assertEqual(library_issues.load(self.runs)["items"][KEY]["status"], "incomplete")
 
     def test_retranslate_zh_generates_fresh_candidate_from_current_en(self):
         _, paper = self.freeze_state()
@@ -312,12 +402,90 @@ class WorkerActionTests(RemedyFixture):
         args = self.worker.call_args.args[0]
         self.assertEqual(args[args.index("--steps") + 1], "qc")
 
+    def test_recover_missing_qc_and_zh_chains_only_one_paper(self):
+        folder = self.seed()
+        zh = (folder/f'{CK}_ZH.md').read_bytes()
+        (folder/f'{CK}_ZH.md').unlink()
+        en = folder/f'{CK}_EN.md'
+        en.write_text(en.read_text(encoding='utf-8').replace('qc: synthetic qc marker\n',''),encoding='utf-8')
+        state, _ = self.freeze_state()
+        state['baseline'] = {'schema':1}
+        state['qa_frozen'] = s.paper_fingerprint(self.paper)
+        s.save_json(self.run_dir/'state.json',state)
+        source_bytes = (self.run_dir/'state.json').read_bytes()
+        before = self.live_hashes()
+        note_before = (folder/f'{CK}_Note.md').read_bytes()
+        other = self.lib/'papers'/'AlreadyAccepted';other.mkdir()
+        kept = other/'AlreadyAccepted_EN.md';kept.write_bytes(b'accepted user content')
+        def recover(args, logfile, env, **kwargs):
+            self.assertEqual(args[args.index('--only')+1], CK)
+            self.assertEqual(args[args.index('--steps')+1], 'qc,zh')
+            self.assertNotIn('--fresh-source',args)
+            self.assertEqual(self.live_hashes(), before)
+            staged = self.staged(kwargs)
+            text = (staged/en.name).read_text(encoding='utf-8')
+            (staged/en.name).write_text(text.replace('\n---\n','\nqc: synthetic qc marker\n---\n',1),encoding='utf-8')
+            (staged/f'{CK}_ZH.md').write_bytes(zh)
+            return 0
+        self.worker.side_effect = recover
+        result = remedy.remedy(self.client,self.runs,self.run_id,KEY,'recover_paper',confirm=True)
+        self.assertTrue(result['ok'],result)
+        self.assertEqual(kept.read_bytes(),b'accepted user content')
+        self.assertEqual((folder/f'{CK}_Note.md').read_bytes(),note_before)
+        self.assertTrue(remedy.diagnose(self.runs,self.run_id,KEY)['accepted'])
+        import library_resume
+        updated, guards, legacy = library_resume.source_record(self.run_id)
+        self.assertFalse(legacy)
+        self.assertTrue(updated['papers'][0]['qa']['ok'])
+        self.assertIn(str(self.run_dir/f'remedy_baseline_{KEY}.json'),guards)
+        self.assertEqual((self.run_dir/'state.json').read_bytes(),source_bytes)
+        baseline=json.loads((self.run_dir/f'remedy_baseline_{KEY}.json').read_bytes())
+        record_path=self.runs/baseline['attempt']/'remedy_state.json'
+        receipt_bytes=record_path.read_bytes()
+        tampered=json.loads(receipt_bytes);tampered['result']['published'].append(str(self.primary))
+        s.save_json(record_path,tampered)
+        with self.assertRaisesRegex(RuntimeError,'超出文献目录'):
+            library_resume.source_record(self.run_id)
+        record_path.write_bytes(receipt_bytes)
+        self.worker.reset_mock()
+        with self.assertRaises(RuntimeError):
+            remedy.remedy(self.client,self.runs,self.run_id,KEY,'recover_paper',confirm=True)
+        self.worker.assert_not_called()
+        (folder/f'{CK}_Note.md').write_bytes(note_before+b'\nuser edit')
+        with self.assertRaisesRegex(RuntimeError,'验收后变化'):
+            library_resume.source_record(self.run_id)
+
+    def test_recovery_failure_preserves_live_bytes_and_existing_qc_skips_qc(self):
+        folder = self.seed();(folder/f'{CK}_ZH.md').unlink()
+        self.freeze_state();before=self.live_hashes()
+        self.worker.return_value=1
+        result=remedy.remedy(self.client,self.runs,self.run_id,KEY,'recover_paper',confirm=True)
+        self.assertFalse(result['ok'])
+        self.assertEqual(self.live_hashes(),before)
+        args=self.worker.call_args.args[0]
+        self.assertEqual(args[args.index('--steps')+1],'zh')
+
     def test_reparse_requires_explicit_fresh_selection(self):
         _, paper = self.freeze_state()
         with self.assertRaisesRegex(RuntimeError, "显式"):
             remedy.remedy(self.client, self.runs, self.run_id, KEY, "reparse_source", confirm=True)
         preview = remedy.remedy(self.client, self.runs, self.run_id, KEY, "reparse_source")
-        self.assertEqual(preview["steps"], ["folders", "md", "qc"])
+        self.assertEqual(preview["steps"], ["folders", "md", "qc", "zh"])
+
+    def test_reparse_protects_annotations_and_removes_stale_translation_only_in_stage(self):
+        _, paper = self.freeze_state()
+        folder=self.lib / "papers" / CK
+        zh=folder / f"{CK}_ZH.md"
+        zh.write_text(zh.read_text(encoding="utf-8")+"\n我的批注",encoding="utf-8")
+        before=zh.read_bytes()
+        preview=remedy.remedy(self.client,self.runs,self.run_id,KEY,"reparse_source")
+        self.assertTrue(preview["user_edit_conflicts"])
+        with self.assertRaisesRegex(RuntimeError,"疑似你的修改"):
+            remedy.remedy(self.client,self.runs,self.run_id,KEY,"reparse_source",{"explicit_fresh_parse":True},confirm=True)
+        _, _, staged=remedy._stage_folder(self.runs,paper,folder,"reparse_source")
+        self.assertFalse((staged/f"{CK}_ZH.md").exists())
+        self.assertEqual(zh.read_bytes(),before)
+        self.worker.assert_not_called()
 
     def test_user_edited_outputs_require_explicit_overwrite_choice(self):
         _, paper = self.freeze_state()
@@ -347,6 +515,21 @@ class WorkerActionTests(RemedyFixture):
 
 
 class LocalActionTests(RemedyFixture):
+    def test_explicit_adoption_of_reading_markup_needs_no_model_and_can_finalize(self):
+        folder=self.seed();state,_=self.freeze_state()
+        state.update(baseline={'schema':1},qa_frozen=s.paper_fingerprint(self.paper))
+        s.save_json(self.run_dir/'state.json',state)
+        zh=folder/f'{CK}_ZH.md'
+        zh.write_text(zh.read_text(encoding='utf-8').replace('观测到的混合','**观测到的混合**'),encoding='utf-8')
+        kept=zh.read_bytes()
+        result=remedy.remedy(self.client,self.runs,self.run_id,KEY,'adopt_existing',confirm=True)
+        self.assertTrue(result['ok'])
+        self.worker.assert_not_called()
+        import library_resume
+        prepared,_,_=library_resume.source_record(self.run_id)
+        self.assertTrue(prepared['papers'][0]['qa']['ok'])
+        self.assertEqual(zh.read_bytes(),kept)
+
     def test_adopt_existing_makes_no_model_call_and_updates_ledgers(self):
         state, paper = self.freeze_state()
         s.save_json(self.runs / "discovery.json", {"schema": 1, "since": "2026-01-01T00:00:00+00:00",
@@ -360,10 +543,10 @@ class LocalActionTests(RemedyFixture):
         self.worker.assert_not_called()  # adoption never starts a model call
         import library_issues
         ledger = library_issues.load(self.runs)
-        self.assertEqual(ledger["items"][KEY]["status"], "complete")
+        self.assertEqual(ledger["items"][KEY]["status"], "incomplete")
         self.assertTrue(ledger["items"][KEY]["hold_released"])
         discovery = json.loads((self.runs / "discovery.json").read_text(encoding="utf-8"))
-        self.assertEqual(discovery["entries"][KEY]["status"], "completed")
+        self.assertEqual(discovery["entries"][KEY]["status"], "pending")
 
     def test_adopt_refuses_when_identity_or_qa_fails(self):
         self.seed(zh_body_text="# 只有标题\n\n没有译文的破损产物。\n")
@@ -394,7 +577,7 @@ class LocalActionTests(RemedyFixture):
         self.assertEqual((folder / f"{CK}_EN.md").read_bytes(), en_before)
         self.assertIn(SOURCE, (folder / f"{CK}_EN.md").read_text(encoding="utf-8"))
         import library_issues
-        self.assertEqual(library_issues.load(self.runs)["items"][KEY]["status"], "complete")
+        self.assertEqual(library_issues.load(self.runs)["items"][KEY]["status"], "incomplete")
         self.assertTrue(Path(result["backup"]).is_dir())
 
     def test_failed_migration_candidate_never_overwrites_bytes(self):
@@ -415,7 +598,7 @@ class LocalActionTests(RemedyFixture):
         result = remedy.remedy(self.client, self.runs, self.run_id, KEY, "exclude", confirm=True)
         self.assertEqual(result["status"], "excluded")
         undone = remedy.remedy(self.client, self.runs, self.run_id, KEY, "undo", confirm=True)
-        self.assertEqual(undone["status"], "needs_repair")
+        self.assertEqual(undone["status"], "incomplete")
         self.worker.assert_not_called()
         # Intake passes but the artifacts fail content QA: recheck must NOT
         # claim the item is fixed.

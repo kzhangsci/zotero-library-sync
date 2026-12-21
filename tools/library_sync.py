@@ -1,4 +1,4 @@
-# Library Sync standalone export; LicensePending. See release/BUILD.md.
+# Library Sync standalone export; Original source MIT; bundled distribution AGPL. See release/DISTRIBUTION_LICENSE.md.
 from __future__ import annotations
 import argparse
 import concurrent.futures as cf
@@ -121,7 +121,12 @@ def dirty_paths(repo):
 @contextlib.contextmanager
 def guarded_file(path, *, writable=False, create=False, movable=False, delete_on_close=False):
     if os.name != 'nt':
-        raise RuntimeError('Automatic publication/commit requires Windows file sharing guards')
+        from library_platform import IS_MAC, posix_guard
+        if not IS_MAC:
+            raise RuntimeError('Unsupported operating system')
+        with posix_guard(path, writable=writable, create=create, delete_on_close=delete_on_close) as stream:
+            yield stream
+        return
     import ctypes
     from ctypes import wintypes
     import msvcrt
@@ -165,6 +170,9 @@ def freeze_files(expected):
         assert_hashes(expected, 'QA/frozen input')
 
 def scoped_commit(repo, paths, message, baseline_dirty=(), *, expected_hashes=None, guard=None):
+    if os.name != 'nt':
+        from library_platform import posix_commit
+        return posix_commit(repo, paths, message, baseline_dirty, expected_hashes=expected_hashes, guard=guard)
     if git(repo, 'diff', '--cached', '--name-only', '-z'):
         raise RuntimeError('Git index contains pre-existing staged work; commit stopped without changing it')
     changed = dirty_paths(repo)
@@ -196,6 +204,13 @@ def scoped_commit(repo, paths, message, baseline_dirty=(), *, expected_hashes=No
 
 @contextlib.contextmanager
 def workflow_lock(path=None):
+    if os.name != 'nt':
+        from library_platform import IS_MAC, posix_lock
+        if not IS_MAC:
+            raise RuntimeError('Unsupported operating system')
+        with posix_lock(path or RUNS / 'workflow.lock'):
+            yield
+        return
     import msvcrt
     path = Path(path or RUNS / 'workflow.lock')
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -215,6 +230,11 @@ def workflow_lock(path=None):
             msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
 
 def active_workers():
+    if os.name != 'nt':
+        from library_platform import IS_MAC, mac_workers
+        if not IS_MAC:
+            raise RuntimeError('Unsupported operating system')
+        return mac_workers()
     command = '@(Get-CimInstance Win32_Process -Filter "Name=\'python.exe\' OR Name=\'pythonw.exe\'" -ErrorAction Stop | Where-Object { $_.CommandLine -match \'(^|[\\\\/\\s"])(sync|sync_runner|intake_new)\\.py([\\s"]|$)\' } | Select-Object ProcessId,CommandLine) | ConvertTo-Json -Compress'
     result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', command], capture_output=True, encoding='utf-8', errors='replace', timeout=25, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     if result.returncode:
@@ -223,6 +243,9 @@ def active_workers():
     return data if isinstance(data, list) else [data]
 
 def release_legacy_paper_lock(path, *, own_pid=None):
+    if sys.platform == 'darwin':
+        from library_platform import reclaim_mac_step_lock
+        return reclaim_mac_step_lock(path)
     import ctypes
     import msvcrt
     from ctypes import wintypes
@@ -256,7 +279,7 @@ def release_legacy_paper_lock(path, *, own_pid=None):
 def assert_idle():
     processes = active_workers()
     locks = list((LIBRARY / 'papers').glob('*/.sync_*.lock'))
-    if not processes and os.name == 'nt':
+    if not processes and (os.name == 'nt' or sys.platform == 'darwin'):
         locks = [path for path in locks if not release_legacy_paper_lock(path)]
     if processes or locks:
         names = '，'.join((path.parent.name + '/' + path.name for path in locks[:3]))
@@ -394,9 +417,16 @@ def make_plan(client, args):
         items = [plan_item(client, key, swap=args.swap) for key in selected]
     from library_control import held_items
     held = held_items(RUNS)
+    from library_issues import load as load_issues
+    manual_items = load_issues(RUNS).get('items', {})
     for paper in items:
+        if manual_items.get(paper['key'], {}).get('status') == 'manual':
+            paper.setdefault('blocked', []).append('人工维护保护中；保留当前文件，请先在历史任务中撤销人工维护')
         if paper['key'] in held:
             paper.setdefault('blocked', []).append('已有暂停/恢复任务，请从任务记录继续：' + held[paper['key']])
+    preview_dirty = None
+    if (LIBRARY / '.git').exists() and any((not p.get('blocked') for p in items)):
+        _, preview_dirty, _ = index_preflight()
     if not refresh_source:
 
         def _has_fulltext(paper):
@@ -404,7 +434,7 @@ def make_plan(client, args):
             return any(((folder / f"{paper['citekey']}_{suffix}.md").is_file() for suffix in ('EN', 'MD')))
         candidates = [p for p in items if not p.get('blocked') and p.get('citekey') and _has_fulltext(p)]
         if candidates:
-            dirty = dirty_paths(LIBRARY)
+            dirty = preview_dirty if preview_dirty is not None else dirty_paths(LIBRARY)
             import yaml
             for paper in candidates:
                 try:
@@ -432,6 +462,11 @@ def make_plan(client, args):
         from library_discovery import load, revision
         ledger = load(RUNS, seed_since=args.since)
         plan['discovery'] = {'mode': 'explicit_date', 'since': ledger['since'], 'seed_since': args.since, 'revision': revision(RUNS), 'observed': items}
+    if discovery is None:
+        missing = [p for p in items if p.get('blocker_code') == 'missing_creator']
+        if missing:
+            plan['deferred'] = missing
+            plan['items'] = [p for p in items if p.get('blocker_code') != 'missing_creator']
     if configured is not None and any((not p.get('blocked') for p in plan['items'])):
         from model_api import check_tongji_model_ids
         check_tongji_model_ids(plan['model_config'], model_roles(plan))
@@ -656,6 +691,17 @@ def assert_unstaged():
         if git(repo, 'diff', '--cached', '--name-only', '-z'):
             raise RuntimeError('Git index contains pre-existing staged work; stopped before publication')
 
+def index_preflight():
+    from library_resume import verified_dirty_indexes
+    current = index_fingerprint()
+    dirty = dirty_paths(LIBRARY)
+    index_paths = {name for name in dirty if name.startswith('indexes/')}
+    if index_paths and (not verified_dirty_indexes(current, index_paths)):
+        listed = '、'.join(sorted(index_paths)[:5])
+        raise RuntimeError(f'索引改动无法与插件的发布记录核对。当前有 {len(index_paths)} 个未提交索引，包括 {listed}。请检查索引差异后重新预演。')
+    assert_unstaged()
+    return (current, dirty - index_paths, sorted(index_paths))
+
 def previous_generated_paths(state, before, dirty, frozen, source_map):
     candidates = {}
     for paper in state['papers']:
@@ -707,8 +753,19 @@ def previous_generated_paths(state, before, dirty, frozen, source_map):
         recovered.difference_update(tracked.split('\x00'))
     return recovered
 
-def finalize(client, state, run, *, frozen, before_index, before, owned, source_map, dirty, commit, env, checkpoint, verify_snapshot=None, extra_guard=None):
+def quarantine_paper(state, paper, reasons):
+    key, ck = (paper['key'], paper.get('citekey', ''))
+    paper['needs_action_reasons'] = reasons
+    state.setdefault('needs_action', []).append({'key': key, 'citekey': ck, 'reasons': reasons, 'paper': paper})
+    state['deferred'].append({'key': key, 'citekey': ck, 'blocked': reasons})
+    state['papers'] = [p for p in state['papers'] if p['key'] != key]
+    state['warnings'].append(f'{ck or key} 待处理：' + '；'.join(reasons))
+
+def finalize(client, state, run, *, frozen, before_index, before, owned, source_map, dirty, commit, env, checkpoint, verify_snapshot=None, extra_guard=None, closeout_index_paths=()):
     snapfile = run / 'snapshot.json'
+    folders = {LIBRARY / 'papers' / p['citekey'] for p in state['papers']}
+    if any((p.parent not in folders or str(p) not in frozen for p in owned)):
+        raise RuntimeError('收尾文件与本次验收凭据不一致，已停止发布索引')
 
     def check_papers():
         current = {}
@@ -758,6 +815,20 @@ def finalize(client, state, run, *, frozen, before_index, before, owned, source_
                 raise RuntimeError(f"{p['citekey']} 索引状态不完整：{row}")
             p['index'] = {k: row.get(k) for k in fields}
         assert_unstaged()
+        note_exclusions = set()
+        for paper in state['papers']:
+            note = LIBRARY / 'papers' / paper['citekey'] / f"{paper['citekey']}_Note.md"
+            if note not in owned:
+                continue
+            reanchored = paper.get('source_refresh', {}).get('reanchored', {})
+            if str(note) not in reanchored and (str(note) in before or not pristine_note(note, source_map[paper['key']])):
+                note_exclusions.add(note)
+                if str(note) not in before:
+                    state['warnings'].append(f'{note.name} 不是空白标准骨架；保留用户内容，不自动提交')
+        changed = {p.relative_to(LIBRARY).as_posix() for p in owned if frozen[str(p)] is not None and before.get(str(p)) != frozen[str(p)] and (p not in note_exclusions)}
+        index_changes = {(Path('indexes') / p.relative_to(staged)).as_posix() for p in staged.rglob('*') if p.is_file() and before_index.get(str(LIBRARY / 'indexes' / p.relative_to(staged))) != sha256(p)}
+        changed = sorted(changed - set(dirty) | recovered | index_changes | set(closeout_index_paths))
+        state['finalize'] = {'paper_paths': [str(p) for p in owned], 'commit_paths': changed, 'recovered_paths': sorted(recovered)}
         state['index_backup'] = str(run / 'index_backup')
         state['finalize_phase'] = 'publishing_indexes'
         checkpoint()
@@ -771,18 +842,6 @@ def finalize(client, state, run, *, frozen, before_index, before, owned, source_
                 check_papers()
                 assert_indexes(published)
             final_guard()
-            note_exclusions = set()
-            for paper in state['papers']:
-                note = LIBRARY / 'papers' / paper['citekey'] / f"{paper['citekey']}_Note.md"
-                reanchored = paper.get('source_refresh', {}).get('reanchored', {})
-                if str(note) in before and str(note) not in reanchored or (str(note) not in reanchored and (not pristine_note(note, source_map[paper['key']]))):
-                    note_exclusions.add(note)
-                    if str(note) not in before:
-                        state['warnings'].append(f'{note.name} 不是空白标准骨架；保留用户内容，不自动提交')
-            changed = [p.relative_to(LIBRARY).as_posix() for p in owned if frozen[str(p)] is not None and before.get(str(p)) != frozen[str(p)] and (p not in note_exclusions)]
-            changed = sorted(set(changed) - set(dirty) | recovered)
-            changed += [Path(name).relative_to(LIBRARY).as_posix() for name, digest in published.items() if before_index.get(name) != digest]
-            state['finalize'] = {'paper_paths': [str(p) for p in owned], 'commit_paths': changed, 'recovered_paths': sorted(recovered)}
             if commit:
                 state['finalize_phase'] = 'library_commit_started'
                 checkpoint()
@@ -900,11 +959,7 @@ def _execute_locked(client, plan):
         blocked = [p for p in plan['items'] if p.get('blocked')]
         if blocked:
             raise RuntimeError('存在阻碍，整批未写入：' + '; '.join((str(p['blocked']) for p in blocked)))
-        dirty = dirty_paths(LIBRARY)
-        if any((p.startswith('indexes/') for p in dirty)):
-            raise RuntimeError('indexes 有预存未提交修改，自动重建会覆盖它；请先检查')
-        assert_unstaged()
-        before_index = index_fingerprint()
+        before_index, dirty, closeout_index_paths = index_preflight()
         tools_dirty = dirty_paths(state_repo())
         checkpoint()
         refresh_before = {}
@@ -955,15 +1010,26 @@ def _execute_locked(client, plan):
                     value['redo_required'] = False
             else:
                 value = apply_item(client, p, swap=plan['swap'])
+            missing_creator = value.get('blocker_code') == 'missing_creator' and value.get('status') == 'blocked'
+            if value.get('key') != p['key']:
+                raise RuntimeError('Intake result does not match the approved item')
+            if missing_creator or (value.get('intake_recheck') is True and (not p.get('refresh_source')) and (not plan['swap']) and (value.get('status') in ('failed', 'blocked'))):
+                reasons = value.get('blocked') or [value['error']]
+                state['deferred'].append({**value, 'title': p.get('title', ''), 'blocked': reasons, 'intake_run_id': state['id']})
+                state['requested'].remove(p['key'])
+                checkpoint()
+                continue
             apply_translation_policy(value, plan, p.get('parent', {}))
             state['papers'].append(value)
             checkpoint()
             if value.get('status') != 'applied' or value.get('blocked') or value.get('redo_required'):
                 raise RuntimeError(f"{p['key']} 附件/元数据未验收或需明确重跑：{value}")
-            if value.get('key') != p['key'] or (not p.get('metadata', {}).get('refresh') and value.get('citekey') != p['citekey']):
+            if not p.get('metadata', {}).get('refresh') and value.get('citekey') != p['citekey']:
                 raise RuntimeError('Intake result does not match the approved item/citekey')
             if p['key'] in continue_verified:
                 value['source_continue'] = {'same_source': True, 'verified_uncommitted': sorted(continue_verified[p['key']])}
+        if not state['papers']:
+            raise RuntimeError('本批文献均在附件准备前暂缓，请按逐篇提示修订后重新检测')
         state.update(phase='worker_snapshot', current_key=None)
         checkpoint()
         scoped_items = []
@@ -998,7 +1064,7 @@ def _execute_locked(client, plan):
         owned = [LIBRARY / 'papers' / p['citekey'] / f"{p['citekey']}_{s}.md" for p in state['papers'] for s in ('EN', 'MD', 'ZH', 'Note')]
         before = fingerprint(owned)
         before.update({str(p): refresh_before[str(p)] for p in owned if str(p) in refresh_before})
-        state['baseline'] = {'schema': 1, 'library_dirty': sorted(dirty), 'tools_dirty': sorted(tools_dirty), 'before': before, 'before_index': before_index, 'owned': [str(p) for p in owned]}
+        state['baseline'] = {'schema': 1, 'library_dirty': sorted(dirty), 'tools_dirty': sorted(tools_dirty), 'before': before, 'before_index': before_index, 'owned': [str(p) for p in owned], 'closeout_index_paths': closeout_index_paths}
         checkpoint()
         frozen = {}
         env = os.environ.copy()
@@ -1036,7 +1102,7 @@ def _execute_locked(client, plan):
                 checkpoint()
                 qa_before = validate_completed_paper(p)
                 p['progress_phase'] = 'validated' if p['qa']['ok'] else 'failed'
-                if p['qa']['ok']:
+                if p['qa']['ok'] and p['exit_code'] == 0:
                     folder = LIBRARY / 'papers' / p['citekey']
                     note = str(folder / f"{p['citekey']}_Note.md")
                     expected_note = p.get('source_refresh', {}).get('reanchored', {}).get(note, before.get(note))
@@ -1051,16 +1117,21 @@ def _execute_locked(client, plan):
         if not finalize_barrier(state, run, checkpoint):
             seal_pause(state, run)
             return finish(state, run, report, commit=False, tools_dirty=tools_dirty, discovery_ledger=discovery_ledger)
-        if not all((p.get('exit_code') in (0, 75) for p in state['papers'])):
-            raise RuntimeError('worker 失败；未将失败伪装成暂停')
-        bad = [p for p in state['papers'] if p['exit_code'] == 0 and (not p.get('qa', {}).get('ok'))]
-        if bad:
-            state['phase'] = 'qa'
-            checkpoint()
-            raise RuntimeError('产物验收未通过；未重建索引/提交；详见各篇 qa 和日志')
-        if any((p['exit_code'] for p in state['papers'])):
+        if any((p['exit_code'] == 75 for p in state['papers'])):
             raise RuntimeError('worker 暂停但缺少暂停请求；未重建索引/提交')
-        finalize(client, state, run, frozen=frozen, before_index=before_index, before=before, owned=owned, source_map=source_map, dirty=dirty, commit=plan['commit'], env=env, checkpoint=checkpoint)
+        failed = [p for p in state['papers'] if p['exit_code'] != 0 or p.get('qa', {}).get('ok') is not True]
+        if len(failed) == len(state['papers']):
+            state['phase'] = 'qa'
+            raise RuntimeError('本批所有文献均未通过验收；请查看逐篇 QA 和日志')
+        for p in failed:
+            codes = sorted({e['code'] for e in (p.get('qa') or {}).get('errors', []) if e.get('code')})
+            reasons = ['产物验收未通过：' + ','.join(codes)] if codes else [f"worker 退出码 {p['exit_code']}"]
+            quarantine_paper(state, p, reasons)
+        if failed:
+            healthy = {p['citekey'] for p in state['papers']}
+            owned = [path for path in owned if path.parent.name in healthy]
+            checkpoint()
+        finalize(client, state, run, frozen=frozen, before_index=before_index, before=before, owned=owned, source_map=source_map, dirty=dirty, commit=plan['commit'], env=env, checkpoint=checkpoint, closeout_index_paths=closeout_index_paths)
     except Exception as e:
         state['status'] = 'blocked'
         state['error'] = f'{type(e).__name__}: {e}'

@@ -920,9 +920,9 @@ test("preview summary separates discovered, executable and deferred with visible
       blocked: ["IntakeBlocked: missing/unmapped publicationTitle: 'Geoscientific Model Development'"] }] };
   await u.controller.previewScope(u.controller.keys); await u.controller.tick();
   assert.equal(u.el("deferred-notice").hidden, false);
-  assert.match(u.el("deferred-notice").textContent, /9UTJAVFW/);
-  assert.match(u.el("deferred-notice").textContent, /Geoscientific Model Development/);
-  assert.match(u.el("deferred-notice").textContent, /暂缓条目/);
+  assert.match(u.el("preview-rows").textContent, /9UTJAVFW/);
+  assert.match(u.el("preview-rows").textContent, /Geoscientific Model Development/);
+  assert.match(u.el("deferred-notice").textContent, /需处理 1 篇/);
   assert.match(u.el("selection-notice").textContent, /发现 2 篇：可执行 1 篇、暂缓 1 篇/);
   assert.match(u.el("operation").textContent, /发现 2 篇 · 可执行 1 篇 · 暂缓 1 篇/);
   assert.match(u.el("message").textContent, /暂缓 1 篇/);
@@ -949,8 +949,8 @@ test("explicit blocked-only items count as deferred and keep start disabled", as
   assert.match(u.el("operation").textContent, /发现 1 篇 · 可执行 0 篇 · 暂缓 1 篇/);
   assert.match(u.el("selection-notice").textContent, /发现 1 篇：可执行 0 篇、暂缓 1 篇/);
   assert.equal(u.el("deferred-notice").hidden, false);
-  assert.match(u.el("deferred-notice").textContent, /Broken2026-EN（ABCDEFG2） Corrupt fulltext item/);
-  assert.match(u.el("deferred-notice").textContent, /无法读取或解析/);
+  assert.match(u.el("preview-rows").textContent, /Broken2026-EN.*Corrupt fulltext item/);
+  assert.match(u.el("preview-rows").textContent, /无法读取或解析/);
   assert.equal(u.el("preview-rows").children.length, 1);  // no duplicated table row
   assert.equal(u.el("start").disabled, true);
   assert.match(u.el("start-reason").textContent, /至少勾选一篇文献/);
@@ -969,9 +969,9 @@ test("automatic mixed preview merges blocked items into the deferred summary wit
   assert.match(u.el("operation").textContent, /发现 3 篇 · 可执行 1 篇 · 暂缓 2 篇/);
   assert.match(u.el("selection-notice").textContent, /发现 3 篇：可执行 1 篇、暂缓 2 篇/);
   const notice = u.el("deferred-notice").textContent;
-  assert.match(notice, /Gallmeier2023GMD-EvaluationLLC4320（9UTJAVFW） Evaluation of LLC4320/);
-  assert.match(notice, /Blocked2026-EN（ABCDEFG3） Blocked in items/);
-  assert.equal(notice.split("\n").length, 3);  // header + two deduplicated entries
+  assert.match(u.el("preview-rows").textContent, /Gallmeier2023GMD-EvaluationLLC4320.*Evaluation of LLC4320/);
+  assert.match(u.el("preview-rows").textContent, /Blocked2026-EN.*Blocked in items/);
+  assert.equal(notice.split("\n").length, 2);  // header + two deduplicated entries
   assert.ok(!notice.includes("Ready2026"));
   assert.equal(u.el("preview-rows").children.length, 3);  // table rows unchanged: 2 items + 1 deferred
   assert.equal(u.el("start").disabled, false);
@@ -1009,8 +1009,8 @@ test("overlapping items and deferred arrays deduplicate counts and notice by key
   assert.match(u.el("operation").textContent, /发现 3 篇 · 可执行 1 篇 · 暂缓 2 篇/);
   assert.match(u.el("selection-notice").textContent, /发现 3 篇：可执行 1 篇、暂缓 2 篇/);
   const notice = u.el("deferred-notice").textContent;
-  assert.equal(notice.split("\n").length, 3);  // header + two unique entries
-  assert.equal(notice.split("Blocked2026-EN").length - 1, 1);  // listed exactly once
+  assert.equal(notice.split("\n").length, 2);  // header + two unique entries
+  assert.equal(u.el("preview-rows").textContent.split("Blocked2026-EN").length - 1, 1);  // listed exactly once
   assert.ok(!notice.includes("Ready2026"));
   u.controller.close();
 });
