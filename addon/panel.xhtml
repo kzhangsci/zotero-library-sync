@@ -1,0 +1,109 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<window xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul"
+        xmlns:h="http://www.w3.org/1999/xhtml" id="library-sync-window"
+        windowtype="library-sync:panel" title="Library Sync · 文献同步" width="1120" height="820">
+  <h:link rel="stylesheet" href="chrome://library-sync/content/panel.css?v=0.1.7"/>
+  <script src="chrome://library-sync/content/bridge-client.js?v=0.1.7"/>
+  <script src="chrome://library-sync/content/picker.js?v=0.1.7"/>
+  <script src="chrome://library-sync/content/panel.js?v=0.1.7"/>
+  <h:main id="panel-scroll" tabindex="0" aria-label="Library Sync 可滚动设置面板">
+    <h:header><h:div><h:h1>Library Sync <h:span>文献同步</h:span></h:h1>
+      <h:p>v0.1.7 · 预演 → 确认 → 后台执行。请保持 Zotero 运行，以提供本地 API。</h:p></h:div>
+      <h:div class="actions"><h:button id="jump-models" type="button">模型设置 ↓</h:button>
+      <h:button id="close-panel" type="button">关闭面板</h:button></h:div></h:header>
+    <h:p id="message" role="status" aria-live="polite">正在读取连接状态…</h:p>
+    <h:section aria-labelledby="connection-title">
+      <h:h2 id="connection-title">连接与路径</h:h2>
+      <h:div class="paths"><h:label for="repo">Repo 目录</h:label><h:input id="repo" type="text" spellcheck="false"/>
+        <h:label for="pythonw">Pythonw 路径</h:label><h:input id="pythonw" type="text" spellcheck="false"/></h:div>
+      <h:div class="actions"><h:button id="save-paths" type="button">保存路径</h:button>
+        <h:button id="connect" type="button">连接 / 启动服务</h:button><h:span id="connection">尚未连接</h:span></h:div>
+      <h:p class="hint">仅保存这两个路径。启动服务不会开始同步；确认已有服务可用时直接复用。</h:p>
+    </h:section>
+    <h:section aria-labelledby="scope-title">
+      <h:h2 id="scope-title">文献范围与预演</h:h2>
+      <h:div class="actions"><h:button id="select-items" type="button">选择当前条目</h:button>
+        <h:button id="discover" type="button">检测新增（任意分类）</h:button><h:span id="scope">尚未选择文献范围</h:span></h:div>
+      <h:pre id="selection" class="compact">在 Zotero 中选择文献，再点击“选择当前条目”。</h:pre>
+      <h:div class="controls">
+        <h:label>文献并行 workers <h:input id="workers" type="number" min="1" max="4" step="1" value="1"/></h:label>
+        <h:div class="chunk-choice"><h:label for="chunk-parallel">分块并行</h:label><h:div class="picker"><h:div class="picker-line"><h:input id="chunk-parallel" type="text" value="1" placeholder="" autocomplete="off" spellcheck="false" readonly="readonly"/><h:button id="chunk-parallel-toggle" type="button" aria-label="选择选项" aria-expanded="false">▾</h:button></h:div><h:div id="chunk-parallel-options" class="picker-options" role="listbox" hidden="hidden"/></h:div></h:div>
+        <h:label>本次上限 <h:input id="limit" type="number" min="0" max="25" step="1" value="0"/></h:label>
+        <h:span class="hint">0 = 不额外限制；按控制器预演决定。</h:span>
+      </h:div>
+      <h:p><h:label class="translation-choice"><h:input id="translate" type="checkbox" checked="checked"/> 本次生成中文翻译（默认开启）</h:label></h:p>
+      <h:p class="hint">取消勾选：只生成原文、质检与笔记，仍自动校验、索引、Git 和通知。中文原文自动跳过翻译；不删除已有译文，不修改 Zotero 标签。</h:p>
+      <h:div class="actions"><h:button id="preview" type="button" disabled="disabled">预演所选文献</h:button>
+        <h:button id="start" type="button" class="primary" disabled="disabled">确认开始</h:button>
+        <h:span id="operation">尚无预演</h:span></h:div>
+      <h:pre id="preview-text">预演不会启动同步。完成后请核对待执行和暂缓条目。</h:pre>
+      <h:div class="table-wrap"><h:table><h:thead><h:tr><h:th>类别</h:th><h:th>文献 / key</h:th><h:th>题名</h:th><h:th>说明</h:th></h:tr></h:thead><h:tbody id="preview-rows"/></h:table></h:div>
+    </h:section>
+    <h:section aria-labelledby="status-title">
+      <h:div class="section-heading"><h:h2 id="status-title">运行状态</h:h2><h:button id="refresh" type="button">刷新状态</h:button></h:div>
+      <h:p id="summary">尚未读取状态</h:p><h:p id="report-path" class="path">报告路径：尚未记录</h:p>
+      <h:div class="table-wrap"><h:table><h:thead><h:tr><h:th>文献 / key</h:th><h:th>题名</h:th><h:th>阶段</h:th><h:th>阶段耗时</h:th><h:th>验收 / 说明</h:th></h:tr></h:thead><h:tbody id="status-rows"/></h:table></h:div>
+      <h:pre id="status-text">每 3 秒只读刷新；关闭面板后后台 worker 继续。</h:pre>
+    </h:section>
+    <h:section aria-labelledby="models-title">
+      <h:h2 id="models-title" tabindex="-1">模型设置</h:h2><h:p id="config-state">尚未读取配置。无配置时仍可查看运行状态。</h:p>
+      <h:div class="model-grid">
+        <h:fieldset><h:legend>原文质检 · QC</h:legend>
+          <h:div class="form-row"><h:label for="qc-provider">Provider / Key 来源</h:label><h:div class="picker"><h:div class="picker-line"><h:input id="qc-provider" type="text" value="glm" placeholder="glm / deepseek" autocomplete="off" spellcheck="false"/><h:button id="qc-provider-toggle" type="button" aria-label="选择选项" aria-expanded="false">▾</h:button></h:div><h:div id="qc-provider-options" class="picker-options" role="listbox" hidden="hidden"/></h:div></h:div>
+          <h:div class="form-row"><h:label for="qc-model-choice">模型选项</h:label><h:div class="picker"><h:div class="picker-line"><h:input id="qc-model-choice" type="text" value="" placeholder="获取后点击选择" autocomplete="off" spellcheck="false" readonly="readonly"/><h:button id="qc-model-choice-toggle" type="button" aria-label="选择选项" aria-expanded="false">▾</h:button></h:div><h:div id="qc-model-choice-options" class="picker-options" role="listbox" hidden="hidden"/></h:div></h:div>
+          <h:label>模型（可手填）<h:input id="qc-model" type="text" placeholder="填写服务支持的模型 ID" spellcheck="false"/></h:label>
+          <h:p class="hint" id="qc-model-notice">获取后从下拉框选择，或直接手填模型 ID；不会自动更换当前模型。</h:p>
+          <h:div class="form-row"><h:label for="qc-effort">Reasoning effort</h:label><h:div class="picker"><h:div class="picker-line"><h:input id="qc-effort" type="text" value="default" placeholder="default = 不发送" autocomplete="off" spellcheck="false"/><h:button id="qc-effort-toggle" type="button" aria-label="选择选项" aria-expanded="false">▾</h:button></h:div><h:div id="qc-effort-options" class="picker-options" role="listbox" hidden="hidden"/></h:div></h:div>
+          <h:div class="form-row"><h:label for="qc-thinking">Thinking</h:label><h:div class="picker"><h:div class="picker-line"><h:input id="qc-thinking" type="text" value="default" placeholder="default = 服务端默认" autocomplete="off" spellcheck="false"/><h:button id="qc-thinking-toggle" type="button" aria-label="选择选项" aria-expanded="false">▾</h:button></h:div><h:div id="qc-thinking-options" class="picker-options" role="listbox" hidden="hidden"/></h:div></h:div>
+          <h:p class="hint" id="qc-effort-notice">建议随 provider / 模型变化；可手填。default 不发送该参数，不替你猜模型能力。</h:p>
+          <h:div class="form-row"><h:label for="qc-protocol">协议</h:label><h:div class="picker"><h:div class="picker-line"><h:input id="qc-protocol" type="text" value="openai_chat_completions" placeholder="openai_chat_completions" autocomplete="off" spellcheck="false"/><h:button id="qc-protocol-toggle" type="button" aria-label="选择选项" aria-expanded="false">▾</h:button></h:div><h:div id="qc-protocol-options" class="picker-options" role="listbox" hidden="hidden"/></h:div></h:div>
+          <h:label>API Base URL<h:input id="qc-base-url" type="url" spellcheck="false"/></h:label>
+          <h:label>模型列表 URL<h:input id="qc-models-url" type="url" spellcheck="false" placeholder="空值使用文档候选，不猜接口"/></h:label>
+          <h:p class="hint">当前支持 OpenAI Chat Completions 兼容协议；不把 Responses / Anthropic 当作同一协议。自填未知协议会明确拒绝。</h:p>
+          <h:button id="qc-defaults" type="button">恢复该服务商默认参数</h:button>
+          <h:label>Timeout（秒）<h:input id="qc-timeout" type="number" min="1" max="1500" step="1" value="1500"/></h:label>
+          <h:label>Max tokens <h:input id="qc-max-tokens" type="number" min="1" max="131072" step="1" value="32768"/></h:label>
+          <h:label>附加参数 JSON<h:textarea id="qc-extra-body" rows="3" spellcheck="false" placeholder="例如：{&quot;temperature&quot;:0.2}">{}</h:textarea></h:label>
+          <h:p class="hint">仅请求体参数；不能覆盖模型、正文、stream、Key 等受保护字段。不支持的参数由接口报错，不静默换参。</h:p>
+          <h:div class="actions"><h:button id="qc-models" type="button">获取模型列表</h:button><h:button id="qc-test" type="button">测试 QC 模型</h:button></h:div>
+        </h:fieldset>
+        <h:fieldset><h:legend>中文翻译 · ZH</h:legend>
+          <h:div class="form-row"><h:label for="zh-provider">Provider / Key 来源</h:label><h:div class="picker"><h:div class="picker-line"><h:input id="zh-provider" type="text" value="glm" placeholder="glm / deepseek" autocomplete="off" spellcheck="false"/><h:button id="zh-provider-toggle" type="button" aria-label="选择选项" aria-expanded="false">▾</h:button></h:div><h:div id="zh-provider-options" class="picker-options" role="listbox" hidden="hidden"/></h:div></h:div>
+          <h:div class="form-row"><h:label for="zh-model-choice">模型选项</h:label><h:div class="picker"><h:div class="picker-line"><h:input id="zh-model-choice" type="text" value="" placeholder="获取后点击选择" autocomplete="off" spellcheck="false" readonly="readonly"/><h:button id="zh-model-choice-toggle" type="button" aria-label="选择选项" aria-expanded="false">▾</h:button></h:div><h:div id="zh-model-choice-options" class="picker-options" role="listbox" hidden="hidden"/></h:div></h:div>
+          <h:label>模型（可手填）<h:input id="zh-model" type="text" placeholder="填写服务支持的模型 ID" spellcheck="false"/></h:label>
+          <h:p class="hint" id="zh-model-notice">获取后从下拉框选择，或直接手填模型 ID；不会自动更换当前模型。</h:p>
+          <h:div class="form-row"><h:label for="zh-effort">Reasoning effort</h:label><h:div class="picker"><h:div class="picker-line"><h:input id="zh-effort" type="text" value="default" placeholder="default = 不发送" autocomplete="off" spellcheck="false"/><h:button id="zh-effort-toggle" type="button" aria-label="选择选项" aria-expanded="false">▾</h:button></h:div><h:div id="zh-effort-options" class="picker-options" role="listbox" hidden="hidden"/></h:div></h:div>
+          <h:div class="form-row"><h:label for="zh-thinking">Thinking</h:label><h:div class="picker"><h:div class="picker-line"><h:input id="zh-thinking" type="text" value="default" placeholder="default = 服务端默认" autocomplete="off" spellcheck="false"/><h:button id="zh-thinking-toggle" type="button" aria-label="选择选项" aria-expanded="false">▾</h:button></h:div><h:div id="zh-thinking-options" class="picker-options" role="listbox" hidden="hidden"/></h:div></h:div>
+          <h:p class="hint" id="zh-effort-notice">建议随 provider / 模型变化；可手填。default 不发送该参数，不替你猜模型能力。</h:p>
+          <h:div class="form-row"><h:label for="zh-protocol">协议</h:label><h:div class="picker"><h:div class="picker-line"><h:input id="zh-protocol" type="text" value="openai_chat_completions" placeholder="openai_chat_completions" autocomplete="off" spellcheck="false"/><h:button id="zh-protocol-toggle" type="button" aria-label="选择选项" aria-expanded="false">▾</h:button></h:div><h:div id="zh-protocol-options" class="picker-options" role="listbox" hidden="hidden"/></h:div></h:div>
+          <h:label>API Base URL<h:input id="zh-base-url" type="url" spellcheck="false"/></h:label>
+          <h:label>模型列表 URL<h:input id="zh-models-url" type="url" spellcheck="false" placeholder="空值使用文档候选，不猜接口"/></h:label>
+          <h:p class="hint">当前支持 OpenAI Chat Completions 兼容协议；不把 Responses / Anthropic 当作同一协议。自填未知协议会明确拒绝。</h:p>
+          <h:button id="zh-defaults" type="button">恢复该服务商默认参数</h:button>
+          <h:label>Timeout（秒）<h:input id="zh-timeout" type="number" min="1" max="1500" step="1" value="1500"/></h:label>
+          <h:label>Max tokens <h:input id="zh-max-tokens" type="number" min="1" max="131072" step="1" value="32768"/></h:label>
+          <h:label>附加参数 JSON<h:textarea id="zh-extra-body" rows="3" spellcheck="false" placeholder="例如：{&quot;temperature&quot;:0.2}">{}</h:textarea></h:label>
+          <h:p class="hint">仅请求体参数；不能覆盖模型、正文、stream、Key 等受保护字段。不支持的参数由接口报错，不静默换参。</h:p>
+          <h:div class="actions"><h:button id="zh-models" type="button">获取模型列表</h:button><h:button id="zh-test" type="button">测试 ZH 模型</h:button></h:div>
+        </h:fieldset>
+      </h:div>
+      <h:div class="model-grid keys">
+        <h:div class="key-field"><h:label>GLM API Key<h:input id="glm-key" type="password" autocomplete="off" spellcheck="false"/></h:label>
+        </h:div>
+        <h:div class="key-field"><h:label>DeepSeek API Key<h:input id="deepseek-key" type="password" autocomplete="off" spellcheck="false"/></h:label>
+        </h:div>
+      </h:div>
+      <h:p id="credentials">密钥保存状态尚未核实；输入框有内容不代表已经保存。</h:p>
+      <h:div class="actions"><h:button id="save-keys" type="button">仅保存 API Keys</h:button><h:button id="save-config" type="button">保存模型配置</h:button><h:button id="reload-config" type="button">重新读取配置</h:button></h:div>
+      <h:p class="hint">连接后读取已存 Key，默认以密码圆点显示；点击输入框内的小眼睛手动显示或隐藏。不另设按钮、倒计时或切换窗口隐藏逻辑。修改后点击保存；未修改的不重复保存，已有 Key 不能误存为空。</h:p>
+      <h:p class="hint">圆点是显示遮罩，磁盘仍用本机加密存储。Key 仅留在本面板内存，不写偏好或日志；关闭面板清除。请勿在显示明文时截图或共享屏幕。模型测试可能产生 API 用量。</h:p>
+      <h:pre id="model-result">模型列表与测试结果将在这里显示。</h:pre>
+      <h:h3>MinerU 解析服务</h:h3>
+      <h:label class="mineru-key-field">MinerU API Key / Token（当前生效值）<h:input id="mineru-key" type="password" autocomplete="off" spellcheck="false"/></h:label>
+      <h:p id="mineru-state">尚未核实 MinerU 密钥保存状态。</h:p>
+      <h:div class="actions"><h:button id="save-mineru" type="button">保存 / 更新 MinerU Key</h:button><h:button id="reload-mineru" type="button">核实保存状态</h:button></h:div>
+      <h:p class="hint">独立保存，不要求填写 QC / ZH 模型；用于之后的解析，不重跑已有文献。保存不会调用 MinerU，也不验证有效期。任务或预演运行时不可更新密钥。</h:p>
+    </h:section>
+    <h:footer>窗口关闭只停止界面轮询；后台处理继续。进程已启动不代表文献已完成 QC、翻译或验收。</h:footer>
+  </h:main>
+</window>
