@@ -1,6 +1,6 @@
 # Library Sync · Zotero 文献同步
 
-**当前版本 0.2.0-beta.26**　[下载本版](https://github.com/kzhangsci/zotero-library-sync/releases/tag/v0.2.0-beta.26) · [全名规则与升级操作](release/NAMING.md) · [历版下载与恢复](release/VERSIONS.md) · [macOS 指南](release/MACOS.md)
+**当前版本 0.2.0-beta.26**　[下载本版](https://github.com/kzhangsci/zotero-library-sync/releases/tag/v0.2.0-beta.26) · [全名规则与升级操作](release/NAMING.md) · [历版下载与恢复](release/VERSIONS.md) · [0.1 系列存档](LEGACY.md) · [macOS 指南](release/MACOS.md)
 
 选择 Zotero 条目或检测分类新增文献，核对预演结果后确认。后台按第一作者姓名统一引用键、PDF、文献目录和 Markdown 名称。举例来说，姓 Zhang、名 Kun 的条目可从 `Zhang2022JGRO-Ocean` 变为 `Zhangkun2022JGRO-Ocean`。只导入文件、检测或预演不会触发改名。
 
