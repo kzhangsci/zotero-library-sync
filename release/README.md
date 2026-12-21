@@ -1,0 +1,86 @@
+# Library Sync 0.2.0-beta.2 — 本地审阅版
+
+**NOT_PUBLISHED · LicensePending**。本包尚未公开发布，项目开源许可证尚待所有者选择。
+包含 AGPL 依赖；不能把本包当作已获许可的 MIT 项目传播。
+
+Windows x64 / Zotero 10.0 预览版。Windows 包自带隔离的 CPython 3.13.17、Requests、
+PyYAML、PyMuPDF 及传递依赖。无需个人迁移仓库、系统 Python、pip 或模型 CLI。
+Zotero、Better BibTeX、系统 Git、解析服务和模型服务账户需用户自行准备；这些外部应用/服务不随包分发。
+
+## 新安装
+
+解压 `library-sync-0.2.0-beta.2-windows-x64.zip` 到普通目录。先预演：
+
+```powershell
+.\setup.ps1 -LibraryDir 'D:\Research\Library' -BaselineDate '2026-10-25' `
+  -InitLibraryGit -GitUserName 'Your Name' -GitUserEmail 'you@example.org'
+```
+
+确认日期和目录后，使用相同参数加 `-Apply`：
+
+```powershell
+.\setup.ps1 -LibraryDir 'D:\Research\Library' -BaselineDate '2026-10-25' `
+  -InitLibraryGit -GitUserName 'Your Name' -GitUserEmail 'you@example.org' -Apply
+```
+
+默认安装目录是 `%LOCALAPPDATA%\LibrarySync`；可用 `-InstallDir` 选择其他目录。
+安装脚本不要求管理员权限，不创建服务或计划任务，不启动同步。
+先从 [Git for Windows 官方站](https://gitforwindows.org/) 安装 Git，或提供
+`-GitPath 'C:\Program Files\Git\cmd\git.exe'`。setup 只检查并使用它，不自动下载或全局安装。
+Library 尚非仓库时必须显式 `-InitLibraryGit` 并填写自己的 Git 姓名/邮箱；仅写该库本地
+Git 配置，不暂存/提交已有内容，不设 remote。已是仓库时省略 `-InitLibraryGit`，保留原配置。
+每次新安装的 DATA 均初始化独立私有 Git 用于报告历史，因此姓名/邮箱参数仍必填；
+DATA 的 `.gitignore` 排除凭据、缓存、解析产物、output 和 CLI 工作目录。
+它保留已有 Library 内容，并拒绝覆盖已有 app/data 安装；升级前应保留旧包和数据。
+`-Limit 0` 或 `-Limit 1` 均表示一个完整安装，不代表文献处理上限。
+
+目录：`app` 放代码和运行时；`data` 放报告、缓存及后续由用户保存的 DPAPI 凭据；
+Library 由用户单独选择。安装配置为 `app/library-sync.json`，没有个人预设路径或密钥。
+默认 Zotero 数据目录为当前用户的 `Zotero`，自定义数据目录可在配置中填写 `zotero_data_dir`。
+
+在 Zotero 的插件管理界面从文件安装 `app/addon/library-sync-0.2.0-beta.2.xpi`。
+默认安装可自动定位；自定义安装需在插件设置中填写 `app` 与 `app/runtime/pythonw.exe`。
+已保存的旧插件路径优先于自动发现，迁移时应明确更新这两个路径。
+更新源为保留域名 `.invalid`；当前只支持手动更新，没有部署自动更新服务。
+
+## 首次 baseline 与日常使用
+
+开始前必须完成 [BBT v2 公式与期刊映射设置](BBT_SETUP.md)。默认 BBT 键和空缩写表
+可能直接阻塞所有期刊条目；该 beta 不承诺开箱处理任意论文。
+
+`BaselineDate` 必填，不自动用今天、不回推到最早条目。安装写入空的新增发现台账，
+边界为指定日期的 **UTC 00:00**；正常新增发现只从此边界开始，避免旧库自动补跑。
+选择旧日期仍可能纳入很多条目，务必先预演并设置小的文献上限。
+明确选择旧条目是另一项用户操作，不应与自动新增发现混淆。
+
+首次在插件设置中授权 Zotero 本地 API，分别配置解析/模型服务，再预演并确认同步。
+安装与离线 smoke 没有验证这些真实服务，也没有运行真实模型。
+支持暂停、继续未完成步骤及仅重试收尾；CLI 入口提供 `--pause`、`--resume-run`。
+运行前先看 `runtime/python.exe tools/library_sync.py --help`，写入操作需明确 `--apply`。
+不要使用旧迁移脚本做首次导入。
+
+发行版不带个人期刊映射或 item pins。`data/reports/journal_acronyms.csv` 初始只有
+`title,proposed` 表头，未知期刊可能阻塞预演；填写自己的期刊缩写后重试。
+Library 中的 `resources/glossary.md` 初始是空术语表，不包含原作者的科研文献或笔记。
+同步收尾可以在 Library 做选择性 Git 提交；缺 Git/仓库/身份配置须先解决，不能把失败显示为完成。
+
+## 离线检查
+
+```powershell
+& "$env:LOCALAPPDATA\LibrarySync\app\runtime\python.exe" -B -X utf8 `
+  "$env:LOCALAPPDATA\LibrarySync\app\release\offline_smoke.py" --smoke --limit 1
+```
+
+另可用 `offline_smoke.py --config` 只读显示安装路径，不读模型凭据。
+验收测试还运行六个实际 CLI 的 `--help`。该检查仅适用于刚安装的空台账/空映射状态，使用合成 PDF 验证依赖，禁止网络、
+启动子进程、读取 `.secrets`、Zotero prefs 或数据库；不应当作真实单篇同步验收。
+
+## 源码与校验
+
+`source.zip` 仅含显式 allowlist 的通用代码、合成测试和文档；无 `.git` 历史、
+个人报告、文献、缓存、凭据或 item pins。`SOURCE_MANIFEST.json` 记录源输入及导出
+文件 SHA-256；`source.sha256` 覆盖源码包文件；`SHA256SUMS.txt` 覆盖发行 ZIP/XPI。
+Windows 包另有 `app/FILES.json` 和 `bundle.sha256`。
+
+参考 [BUILD.md](BUILD.md)、[PRIVACY.md](PRIVACY.md)、[LICENSE_PENDING.md](LICENSE_PENDING.md)
+及 [第三方对应源码获取指引](THIRD_PARTY_SOURCE_GUIDE.md)。
