@@ -1,4 +1,4 @@
-# Library Sync standalone export; LicensePending. See release/BUILD.md.
+# Library Sync standalone export; Original source MIT; bundled distribution AGPL. See release/DISTRIBUTION_LICENSE.md.
 from __future__ import annotations
 import argparse
 from collections import Counter
@@ -24,9 +24,16 @@ WIKI_IMAGE = re.compile('!\\[\\[([^\\]\\n]+)\\]\\]')
 HTML_IMAGE = re.compile('<img\\b[^>]*\\bsrc\\s*=\\s*[\\"\\x27]([^\\"\\x27]+)[\\"\\x27]', re.I)
 DISPLAY = re.compile('(?<!\\\\)\\$\\$.*?(?<!\\\\)\\$\\$|\\\\\\[.*?\\\\\\]|\\\\begin\\{(equation\\*?|align\\*?|gather\\*?|multline\\*?)\\}.*?\\\\end\\{\\1\\}', re.S)
 MARKER = re.compile('^\\s*(?:#{1,6}\\s*)?(\\[\\d+\\]|【\\d+】|\\d+[.)])(?:[ \\t]*(.*))?$')
+META_CASE_INSENSITIVE_FIELDS = ('doi', 'title')
+
+def _meta_equal(field: str, a, b) -> bool:
+    if field not in META_CASE_INSENSITIVE_FIELDS:
+        return a == b
+    norm = lambda x: re.sub('\\s+', ' ', str(x if x is not None else '').strip()).casefold()
+    return norm(a) == norm(b)
 LABEL_LINE = re.compile('\\*{0,2}\\([a-z0-9]{1,4}(?:\\s*[,，]\\s*[a-z0-9]{1,4})*\\)\\*{0,2}\\.?')
 PLACEHOLDER = re.compile("此段模型拒绝翻译|(?:无法|不能|拒绝|未能)(?:提供)?(?:此段|该段|这段|全文|该内容|此内容)?(?:的)?翻译|translation (?:failed|missing paragraphs)|missing paragraphs|(?:unable|cannot|can't|refuse) to translate|\\[translation failed\\]", re.I)
-STALL = re.compile('(?:稍后|待补充|待翻译|正在核对|正在处理|正在读取|请稍等)|will (?:provide|translate)|let me (?:check|read)|checking the', re.I)
+STALL = re.compile('(?:稍后(?:[^。！？\\n]{0,16}(?:翻译|译文|回复)|[。.!！…\\s]*$)|待补充|待翻译|正在核对|正在处理|正在读取|请稍等)|will (?:provide|translate)|let me (?:check|read)|checking the', re.I)
 SEMANTIC_LIMIT = '自动 QA 仅检查元信息、文件和结构覆盖；非空译文仍可能漏译句子、错译术语、数值、否定或因果关系。不能保证科学正确，不能替代原 QC 护栏、PDF 对照和人工语义审阅；未调用 LLM。'
 
 def _issue(issues: list, code: str, message: str, **where) -> None:
@@ -97,6 +104,16 @@ def label_image_paragraph(text: str) -> bool:
     lines = [line for line in text.splitlines() if line.strip()]
     labels = [line for line in lines if not image_only_line(line)]
     return bool(labels) and len(labels) < len(lines) and all((LABEL_LINE.fullmatch(line.strip()) for line in labels))
+_BARE_PANEL_LABEL = re.compile('(\\*{0,2})\\([a-z]\\)\\1\\.?')
+
+def bare_panel_labels(text: str) -> bool:
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return bool(lines) and all((_BARE_PANEL_LABEL.fullmatch(line) for line in lines))
+
+def _align_panel_labels(expected, actual):
+    for source, translated in zip(expected, actual):
+        if source['kind'] == 'quote' and translated['kind'] == 'orphan' and bare_panel_labels(source['text']) and (_norm(source['text']) == _norm(translated['text'])):
+            source['kind'] = translated['kind'] = 'panel_label'
 
 def _kind(text: str) -> str:
     if text.startswith('#'):
@@ -108,6 +125,30 @@ def _kind(text: str) -> str:
     if label_image_paragraph(text):
         return 'label_image'
     return 'quote'
+EMPTY_HEADING = re.compile('#{1,6}')
+
+def heading_line(text, marker):
+    lines = text.splitlines()
+    matches = [i for i, line in enumerate(lines) if line.rstrip(' \t') == marker]
+    if len(matches) != 1:
+        return None
+    pos = matches[0]
+    if lines[0].lstrip('\ufeff') == '---' and '---' not in lines[1:pos]:
+        return None
+    fence = ''
+    for line in lines[:pos]:
+        match = re.match('^ {0,3}(\\x60{3,}|~{3,})(.*)$', line)
+        if match and (not fence):
+            fence = match[1]
+        elif match and match[1].startswith(fence) and (not match[2].strip()):
+            fence = ''
+    return None if fence else pos + 1
+
+def aligned_blocks(expected, actual):
+
+    def key(unit):
+        return (unit['kind'], '' if unit['kind'] == 'heading' else _norm(unit['text']))
+    return SequenceMatcher(None, list(map(key, expected)), list(map(key, actual)), autojunk=False).get_opcodes()
 
 def _expected_units(body: str) -> list[dict]:
     units = []
@@ -169,6 +210,14 @@ def _actual_units(body: str, title: str, errors: list, file: str) -> list[dict]:
                 units.append({'kind': 'orphan' if kind == 'quote' else kind, 'text': paragraph})
             i += 1
     return units
+
+def reading_content(text: str, managed: list[str]) -> str:
+    keep = {_image_key(target) for target in managed}
+    text = IMAGE.sub(lambda m: m[0] if _image_key(m[1].strip('<>')) in keep else '', text)
+    text = WIKI_IMAGE.sub(lambda m: m[0] if _image_key(m[1].split('|')[0]) in keep else '', text)
+    text = re.sub('<img\\b[^>]*>', lambda m: m[0] if any((_image_key(x) in keep for x in _images(m[0]))) else '', text, flags=re.I)
+    text = re.sub('(?m)^> \\[!(?:note|tip|question)\\][^\\n]*(?:\\n>[^\\n]*)*', '', text, flags=re.I)
+    return text
 
 def _images(text: str) -> list[str]:
     return [m[1].strip('<>') for m in IMAGE.finditer(text)] + [m[1].split('|', 1)[0] for m in WIKI_IMAGE.finditer(text)] + [html.unescape(m[1]) for m in HTML_IMAGE.finditer(text)]
@@ -241,6 +290,7 @@ def _translation_checks(text: str, source: str, errors: list, warnings: list, fi
 
 def _alignment(body: str, zh_body: str, title: str, errors: list, warnings: list, metrics: dict, file: str) -> None:
     expected, actual = (_expected_units(body), _actual_units(zh_body, title, errors, file))
+    _align_panel_labels(expected, actual)
     en_quotes = [_norm(u['text']) for u in expected if u['kind'] == 'quote']
     zh_quotes = [_norm(u['text']) for u in actual if u['kind'] == 'quote']
     matcher = SequenceMatcher(None, en_quotes, zh_quotes, autojunk=False)
@@ -260,16 +310,16 @@ def _alignment(body: str, zh_body: str, title: str, errors: list, warnings: list
         elif unit['kind'] == 'orphan':
             _issue(errors, 'translation_orphan', '出现没有对应 quote 的正文或残留内容。', file=file, unit=index)
             _translation_checks(unit['text'], '', errors, warnings, file, index)
-
-    def key(unit):
-        return (unit['kind'], '' if unit['kind'] == 'heading' else _norm(unit['text']))
-    structure = SequenceMatcher(None, list(map(key, expected)), list(map(key, actual)), autojunk=False)
     differences = 0
-    for op, a, b, c, d in structure.get_opcodes():
+    for op, a, b, c, d in aligned_blocks(expected, actual):
         if op == 'equal':
-            for source, translated in zip(expected[a:b], actual[c:d]):
+            for number, (source, translated) in enumerate(zip(expected[a:b], actual[c:d]), c + 1):
                 if source['kind'] == 'heading':
-                    _translation_checks(translated['text'], source['text'], errors, warnings, file, c + 1)
+                    if EMPTY_HEADING.fullmatch(source['text']):
+                        paired = source['text'] == translated['text']
+                        _issue(errors, 'paired_empty_heading' if paired else 'source_empty_heading', '英文和中文各有一行空标题，请核对前后文后移除这两行。' if paired else '英文标题缺少文字，现有中文标题应与原页核对。请先补全英文或确认两处内容。', file=file, unit=number, en_unit=a + number - c)
+                    else:
+                        _translation_checks(translated['text'], source['text'], errors, warnings, file, number)
             continue
         differences += 1
         _issue(errors, 'structure_coverage', f'{op}: EN 单元 {a + 1}:{b} 与 ZH 单元 {c + 1}:{d} 不对应。', file=file, expected_kinds=[u['kind'] for u in expected[a:b]], actual_kinds=[u['kind'] for u in actual[c:d]])
@@ -290,7 +340,7 @@ def _alignment(body: str, zh_body: str, title: str, errors: list, warnings: list
     if en_images != zh_images:
         _issue(errors, 'image_coverage', '译文展示的图片与 EN 数量/目标不同；quote 中的图片不计入。', file=file, missing=list((en_images - zh_images).elements()), extra=list((zh_images - en_images).elements()))
 
-def validate_paper(folder: Path, expected_key: str, expected_pdf: str, require_qc=True, require_translation=True) -> dict:
+def validate_paper(folder: Path, expected_key: str, expected_pdf: str, require_qc=True, require_translation=True, *, candidate_zh=None) -> dict:
     folder = Path(folder)
     errors, warnings, metrics = ([], [], {'folder': str(folder), 'citekey': expected_key, 'input_sha256': {}})
     result = {'ok': False, 'errors': errors, 'warnings': warnings, 'metrics': metrics}
@@ -329,7 +379,7 @@ def validate_paper(folder: Path, expected_key: str, expected_pdf: str, require_q
                 continue
             stat = path.stat()
             watched[path] = (stat.st_size, stat.st_mtime_ns, stat.st_ino)
-            raw = path.read_bytes()
+            raw = candidate_zh if suffix == 'ZH' and candidate_zh is not None else path.read_bytes()
             metrics['input_sha256'][path.name] = hashlib.sha256(raw).hexdigest()
             try:
                 text = raw.decode('utf-8-sig').replace('\r\n', '\n').replace('\r', '\n')
@@ -367,7 +417,7 @@ def validate_paper(folder: Path, expected_key: str, expected_pdf: str, require_q
                 _issue(errors, 'source_pdf', '全文必须明确记录指定无批注正本 source_pdf。', file=name)
             for suffix, (other, _, other_name) in documents.items():
                 for field in ('zotero_key', 'doi', 'title'):
-                    if other.get(field) != fm.get(field):
+                    if not _meta_equal(field, other.get(field), fm.get(field)):
                         _issue(errors, 'metadata_mismatch', f'{field} 与全文元信息不一致。', file=other_name)
                 if suffix != 'Note' and (not other.get('source')):
                     _issue(errors, 'metadata_source', '缺少生成来源 source。', file=other_name)
@@ -386,7 +436,20 @@ def validate_paper(folder: Path, expected_key: str, expected_pdf: str, require_q
             if 'ZH' in documents:
                 if chinese:
                     _issue(warnings, 'chinese_has_translation', '中文原文无需 ZH；已有历史 ZH 仅检查，不会覆盖或删除。')
-                _alignment(body, documents['ZH'][1], str(fm.get('title', '')), errors, warnings, metrics, documents['ZH'][2])
+                zh_body = documents['ZH'][1]
+                if fm.get('image_policy') == 'manual_figures':
+                    try:
+                        managed = json.loads(fm['managed_images'])
+                        if not isinstance(managed, list) or not all((isinstance(x, str) for x in managed)):
+                            raise ValueError('invalid image list')
+                        if Counter(map(_image_key, managed)) - Counter(map(_image_key, _images(body))):
+                            _issue(errors, 'image_coverage', '原文缺少受管理的公式、表格或保留图片。', file=name)
+                        body, zh_body = (reading_content(body, managed), reading_content(zh_body, managed))
+                        metrics['image_policy'] = 'manual_figures'
+                        _issue(warnings, 'reading_annotations', '个人截图和明确标注的 note/tip/question 批注不参与英中对齐；正文和受管理图片仍严格核验。')
+                    except (KeyError, ValueError, TypeError):
+                        _issue(errors, 'image_policy', '图片策略缺少有效的受管理图片清单。', file=name)
+                _alignment(body, zh_body, str(fm.get('title', '')), errors, warnings, metrics, documents['ZH'][2])
             elif require_translation and (not chinese):
                 _issue(errors, 'translation_missing', '外文论文缺少 ZH 翻译。')
             else:
@@ -409,6 +472,177 @@ def validate_paper(folder: Path, expected_key: str, expected_pdf: str, require_q
         _issue(errors, 'read_error', f'无法完成只读检查：{exc}')
     result['ok'] = not errors
     return result
+
+def request_issues(log, ck):
+    found = []
+    for record in log or []:
+        match = re.fullmatch('!! request_location (qc|zh) ([1-9][0-9]{0,7}) ([a-f0-9]{64}) (.+)', str(record).strip())
+        if not match or match[4] not in (f'{ck}_EN.md', f'{ck}_MD.md'):
+            continue
+        role = '英文质检' if match[1] == 'qc' else '中文翻译'
+        found.append({'code': 'model_request', 'message': f'{role}请求未完成。摘录为该请求的起始段，具体服务错误见诊断。', 'file': match[4], 'line': int(match[2]), 'line_sha256': match[3]})
+        if len(found) >= 4:
+            break
+    return found
+
+def issue_evidence(folder, ck, result, limit=16):
+    from library_resume import safe_path
+    issues = (result or {}).get('errors', [])
+    if not issues or folder is None:
+        return []
+    hashes = (result.get('metrics') or {}).get('input_sha256', {})
+    docs, names, paths, changed = ({}, {}, {}, set())
+    for kind in ('EN', 'MD', 'ZH', 'Note'):
+        name = f'{ck}_{kind}.md'
+        names[name] = kind
+        try:
+            p = safe_path(folder, name)
+            paths[kind] = str(p)
+            if not p.is_file():
+                continue
+            with p.open('rb') as stream:
+                raw = stream.read(8 * 1024 * 1024 + 1)
+            if len(raw) > 8 * 1024 * 1024:
+                continue
+            if hashes.get(name) and hashlib.sha256(raw).hexdigest() != hashes[name]:
+                changed.add(kind)
+                continue
+            docs[kind] = raw.decode('utf-8-sig').replace('\r\n', '\n')
+        except (OSError, ValueError):
+            continue
+    origin = 'EN' if 'EN' in docs else 'MD'
+    meta, body, _ = _front_matter(docs.get(origin, ''))
+    zh_meta, zh_body, _ = _front_matter(docs.get('ZH', ''))
+    if meta.get('image_policy') == 'manual_figures':
+        try:
+            managed = json.loads(meta['managed_images'])
+            if isinstance(managed, list) and all((isinstance(x, str) for x in managed)):
+                body, zh_body = (reading_content(body, managed), reading_content(zh_body, managed))
+        except (TypeError, ValueError, KeyError):
+            pass
+    en = _expected_units(body)
+    zh = _actual_units(zh_body, str(meta.get('title', zh_meta.get('title', ''))), [], '')
+    _align_panel_labels(en, zh)
+
+    def excerpt(kind, phrase, label):
+        raw = docs.get(kind, '')
+        if not raw or not phrase:
+            return None
+        for needle in (phrase.strip(), *[v.strip() for v in phrase.splitlines() if v.strip()][:3]):
+            if not needle:
+                continue
+            pos = raw.find(needle)
+            if pos < 0 or raw.find(needle, pos + 1) >= 0:
+                continue
+            return {'label': label, 'path': paths[kind], 'line': raw.count('\n', 0, pos) + 1, 'text': raw[pos:pos + min(420, len(needle))]}
+        return None
+    output = []
+    for issue in issues[:limit]:
+        code, message = (str(issue.get('code', '')), str(issue.get('message', '')))
+        kind = names.get(issue.get('file')) or (origin if issue.get('file') == 'EN' else None)
+        kind = kind or {'translation_missing': 'ZH', 'note_missing': 'Note'}.get(code)
+        row = {'code': code[:64], 'message': message[:400], 'path': paths.get(kind, ''), 'snippets': []}
+        output.append(row)
+        if changed.intersection({kind, 'EN', 'MD', 'ZH'}):
+            row['location_note'] = '文件在上次验收后有改动。请先复查，按新结果定位。'
+            continue
+
+        def add(k, phrase, label):
+            snippet = excerpt(k, phrase, label)
+            if snippet and snippet not in row['snippets']:
+                row['snippets'].append(snippet)
+
+        def add_unit(number, units, lang):
+            if type(number) is not int or not 1 <= number <= len(units):
+                return
+            u = units[number - 1]
+            if lang == 'ZH' and u['kind'] == 'quote':
+                add('ZH', '\n'.join(('> ' + line for line in u['text'].splitlines())), '译文文件中的英文引文')
+                add('ZH', u['translation'], '译文')
+                add(origin, u['text'], '原文文件')
+            else:
+                add(lang, u['text'], '原文文件' if lang != 'ZH' else '译文文件')
+        if code == 'model_request':
+            lines = docs.get(kind, '').splitlines()
+            line = issue['line']
+            if 1 <= line <= len(lines) and hashlib.sha256(lines[line - 1].encode('utf-8')).hexdigest() == issue['line_sha256']:
+                row['snippets'].append({'label': '请求所含原文的起始行', 'path': paths[kind], 'line': line, 'text': lines[line - 1][:420]})
+            else:
+                row['location_note'] = '请求记录与当前文件行不匹配，请核对模型日志。'
+            continue
+        if type(issue.get('unit')) is int:
+            row['unit'] = issue['unit']
+            en_number = issue.get('en_unit', row['unit'])
+            if code in ('paired_empty_heading', 'translation_empty') and type(en_number) is int and (1 <= en_number <= len(en)) and (1 <= row['unit'] <= len(zh)):
+                left, right = (en[en_number - 1], zh[row['unit'] - 1])
+                if left == right and left['kind'] == 'heading' and EMPTY_HEADING.fullmatch(left['text']):
+                    row['code'] = 'paired_empty_heading'
+                    row['message'] = '英文和中文均为空标题。请核对前后文后移除这两行。'
+                    for doc in (origin, 'ZH'):
+                        number = heading_line(docs.get(doc, ''), left['text'])
+                        if number:
+                            row['snippets'].append({'label': doc + ' 空标题', 'path': paths[doc], 'line': number, 'text': left['text']})
+                    if len(row['snippets']) < 2:
+                        row['location_note'] = '空标题出现多次或来自格式转换，需要结合上下文定位。'
+                    continue
+            if 1 <= row['unit'] <= len(zh) and code in ('translation_marker', 'translation_placeholder'):
+                u = zh[row['unit'] - 1]
+                value = u.get('translation', u['text'])
+                for line in value.splitlines():
+                    if code == 'translation_marker' and line.lstrip().startswith(message.split('：')[-1]) or (code == 'translation_placeholder' and (PLACEHOLDER.search(line) or STALL.search(line))):
+                        add('ZH', line, '触发检查的译文行')
+                        break
+            add_unit(row['unit'], zh, 'ZH')
+        if code == 'structure_coverage':
+            span = re.search('EN 单元 (\\d+):(\\d+) 与 ZH 单元 (\\d+):(\\d+)', message)
+            if span:
+                a, b, c, d = map(int, span.groups())
+                if a <= b:
+                    add_unit(a, en, origin)
+                if c <= d:
+                    add_unit(c, zh, 'ZH')
+        if code == 'quote_coverage':
+            left, right = ([u for u in units if u['kind'] == 'quote'] for units in (en, zh))
+            diff = SequenceMatcher(None, [_norm(u['text']) for u in left], [_norm(u['text']) for u in right], autojunk=False)
+            for op, a, b, c, d in diff.get_opcodes():
+                if op != 'equal':
+                    if a < b:
+                        add_unit(a + 1, left, origin)
+                    if c < d:
+                        add_unit(c + 1, right, 'ZH')
+                    break
+        if code in ('formula_mismatch', 'references_changed'):
+            if code == 'formula_mismatch':
+                left = [m[0] for m in DISPLAY.finditer(body)]
+                right = [m[0] for u in zh for m in DISPLAY.finditer(u.get('translation', u['text']))]
+            else:
+                left, right = ([u['text'] for u in units if u['kind'] == 'references'] for units in (en, zh))
+            for op, a, b, c, d in SequenceMatcher(None, list(map(_norm, left)), list(map(_norm, right)), autojunk=False).get_opcodes():
+                if op != 'equal':
+                    if a < b:
+                        add(origin, left[a], '原文文件')
+                    if c < d:
+                        add('ZH', right[c], '译文文件')
+                    break
+        if code.startswith('image_'):
+            for k, targets in ((origin, issue.get('missing', [])), ('ZH', issue.get('extra', [])), (kind, [message.split('：', 1)[-1]])):
+                for target in targets[:2]:
+                    if target:
+                        add(k, next((line for line in docs.get(k, '').splitlines() if target in line), ''), '图片引用')
+        if kind and (code.startswith('metadata_') or code in ('source_pdf', 'qc_missing', 'qc_mismatch', 'front_matter')):
+            match = re.search('\\b(citekey|zotero_key|doi|title|source_pdf|source|qc)\\b', message, re.I)
+            field = match.group(1).lower() if match else 'qc' if code.startswith('qc_') else ''
+            if field:
+                for k in dict.fromkeys((kind, origin)):
+                    header = re.match('\\A---\\s*\\n(.*?)\\n---', docs.get(k, ''), re.S)
+                    line = re.search('(?m)^' + field + ':[^\\n]*', header[1]) if header else None
+                    if line:
+                        add(k, line[0], '元数据')
+        if not row['snippets']:
+            row['location_note'] = '此项涉及缺失内容、文件整体或多处匹配，无法唯一定位到一行。'
+        elif not hashes:
+            row['location_note'] = '旧报告未保存文件指纹，下列摘录来自当前文件，修改前可先复查。'
+    return output
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)

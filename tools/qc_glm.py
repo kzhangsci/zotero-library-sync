@@ -1,4 +1,4 @@
-# Library Sync standalone export; LicensePending. See release/BUILD.md.
+# Library Sync standalone export; Original source MIT; bundled distribution AGPL. See release/DISTRIBUTION_LICENSE.md.
 from __future__ import annotations
 import difflib
 import os
@@ -154,17 +154,101 @@ def qc_chunk(paras: list[str], be, cache_dir=None) -> tuple[dict[int, str], list
         if getattr(e, 'stop_workflow', False):
             raise
         return ({}, [f'backend error: {str(e)[:120]}'])
+    return evaluate(paras, parse_changes(text, len(paras)))
+PATCH_PROMPT = PROMPT.replace('修改后的完整段落', '优先只返回局部修改，格式为 @@ [["原文中唯一的一小段","修正后的小段"]]，同一段多处修改放在同一个 JSON 数组中。原文一侧要足够定位，不得重叠。仅当局部修改无法表达时，才给修改后的完整段落。')
+
+def scientific_tokens(text):
+    text = text.replace('−', '-')
+    numbers = re.findall('[+-]?\\d+(?:\\.\\d+)?', text)
+    math = [re.sub('\\\\[,;!]|[\\s\\u2009]', '', m) for m in re.findall('(?<!\\\\)\\$(?:\\\\.|[^$\\n])+\\$', text)]
+    return (numbers, math, text.count('$'))
+
+class LocalProposal(str):
+    pass
+
+def request_changes(group, be, cache, event):
+    from glm_concurrency import _digest, qc_reply
+    import json
+    numbered = '\n\n'.join((f'[{i}]\n{p}' for i, p in enumerate(group, 1)))
+    old = PROMPT + numbered
+    prior = cache / (_digest(['qc-reply-v1', cache.name, be.cache_identity, old]) + '.json')
+    prompt = old if prior.is_file() else PATCH_PROMPT + numbered
+
+    def decode(reply):
+        changes = parse_changes(reply, len(group))
+        for num, value in changes.items():
+            if not value.startswith('@@'):
+                continue
+            source = group[num - 1]
+            try:
+                patches = json.loads(value[2:].strip())
+                if not isinstance(patches, list) or not 1 <= len(patches) <= 64:
+                    raise ValueError
+                spans = []
+                for pair in patches:
+                    if not isinstance(pair, list) or len(pair) != 2 or (not all((isinstance(x, str) for x in pair))) or (not pair[0].strip()) or (source.count(pair[0]) != 1) or ('\n\n' in pair[1]):
+                        raise ValueError
+                    start = source.index(pair[0])
+                    spans.append((start, start + len(pair[0]), pair[1]))
+                end = len(source)
+                subset = source
+                original_tokens = scientific_tokens(source)
+                for start, stop, new in sorted(spans, reverse=True):
+                    if stop > end:
+                        raise ValueError
+                    source = source[:start] + new + source[stop:]
+                    partial = subset[:start] + new + subset[stop:]
+                    if scientific_tokens(partial) == original_tokens:
+                        subset = partial
+                    end = start
+                if not source.strip():
+                    raise ValueError
+                changes[num] = LocalProposal(source)
+                changes[num].conservative = subset
+            except (ValueError, TypeError):
+                raise QCProtocolError('ambiguous or malformed local patch') from None
+        return changes
+    return decode(qc_reply(prompt, be, cache, decode, event=event))
+
+def verified_ligature(old, suggestion, pdf):
+    if not pdf:
+        return None
+    for m in re.finditer('\\b([A-Za-z]{2,}?)(?:fi|fl){8,} ([a-z]{2,})\\b', old):
+        word = m[1] + m[2]
+        prefix = norm(clean(old[:m.start()]))[-24:]
+        if len(prefix) >= 15 and pdf.count(prefix + norm(word)) == 1 and (prefix + norm(m[0]) not in pdf) and (norm(clean(suggestion)).count(prefix + norm(word)) == 1) and (not old[:m.start()].count('$') % 2):
+            return old[:m.start()] + word + old[m.end():]
+    return None
+
+def evaluate(paras, changes, audit=None, pdf=''):
     ok, rejected = ({}, [])
-    for i, new in parse_changes(text, len(paras)).items():
-        new = keep_quote_style(paras[i - 1], new)
-        why = judge(paras[i - 1], new)
+    for i, new in changes.items():
+        old = paras[i - 1]
+        subset = getattr(new, 'conservative', old)
+        new = keep_quote_style(old, new)
+        if subset != old and subset != new and (scientific_tokens(old) != scientific_tokens(new)):
+            if audit:
+                audit(i, old, new, '数字或公式变动未采用，其他修改单独检查')
+            new = keep_quote_style(old, subset)
+        why = judge(old, new)
         if why == 'identical':
             continue
+        if not why and scientific_tokens(old) != scientific_tokens(new):
+            why = '数字或公式发生变化，请核对 PDF'
+        if why and (isolated := verified_ligature(old, new, pdf)):
+            if audit and isolated != new:
+                audit(i, old, new, why + '，仅采用已由 PDF 确认的单词')
+            new, why = (isolated, '')
         if why:
-            rejected.append(f'rejected [{i}] ({why}): {diff_words(paras[i - 1], new, 1)}')
+            if audit:
+                audit(i, old, new, why)
+            rejected.append(f'rejected [{i}] ({why}): {diff_words(old, new, 1)}')
         else:
             ok[i] = new
     if len(rejected) >= MIN_REJECTS and len(rejected) > len(ok):
+        if audit:
+            for i, new in ok.items():
+                audit(i, paras[i - 1], new, 'chunk dropped')
         return ({}, [f'chunk dropped: {len(rejected)} of {len(rejected) + len(ok)} proposals failed the guardrails'] + rejected)
     return (ok, rejected)
 
@@ -248,58 +332,78 @@ UNANSWERED_ROUNDS = 2
 UNANSWERED_WAIT = 300
 
 def qc_body(body: str, be, pdf_text: str='', chunk_cache=None) -> tuple[str, list[str], list[str]]:
-    todo = [p.strip() for p in re.split('\\n\\s*\\n', body) if p.strip() and (not skip(p))]
-    out_body = body
-    accepted, notes = ([], [])
-
-    def use(group: list[str], ok: dict[int, str]) -> None:
-        nonlocal out_body
-        for i, new in ok.items():
-            old = group[i - 1]
-            pos = out_body.find(old)
-            if pos < 0:
-                continue
-            if pdf_text:
-                edits = [e for e in pdf_check(old, new, pdf_text, out_body[max(0, pos - 300):pos], out_body[pos + len(old):pos + len(old) + 300]) if e[0] >= GUARD_MIN_CHARS]
-                if edits:
-                    size, before, after = edits[0]
-                    notes.append(f'rejected [pdf] ({len(edits)} span(s) away from the PDF text layer, e.g. {before[:60]!r} -> {after[:60]!r}, {size} chars)')
-                    continue
-            out_body = out_body[:pos] + new + out_body[pos + len(old):]
-            accepted.append(diff_words(old, new))
-
-    def run(groups: list[list[str]]) -> list[tuple[list[str], dict[int, str], list[str]]]:
-
-        def ask(group):
-            return qc_chunk(group, be, chunk_cache) if chunk_cache is not None else qc_chunk(group, be)
-        if QC_PARALLEL <= 1 or len(groups) < 2:
-            return [(g, *ask(g)) for g in groups]
-        with ThreadPoolExecutor(max_workers=min(QC_PARALLEL, len(groups))) as pool:
-            return [(g, *r) for g, r in zip(groups, pool.map(ask, groups))]
+    import library_qc as controller
+    session = controller.CURRENT.get()
+    spans = []
+    start = 0
+    for boundary in re.finditer('\\n\\s*\\n|\\Z', body):
+        part = body[start:boundary.start()]
+        if part.strip() and (not skip(part.strip())):
+            spans.append((start + len(part) - len(part.lstrip()), start + len(part.rstrip())))
+        start = boundary.end()
+    todo = [body[l:r] for l, r in spans]
     budget = CHUNK_CHARS
     profile = getattr(be, 'cache_identity', {})
     if profile.get('provider') == 'tongji' and profile.get('model') == 'DeepSeek-V4.1-Flash' and (profile.get('reasoning_effort') == 'max'):
         budget = min(budget, 3500)
-    pending = []
-    for group, ok, n in run(list(chunks(todo, budget))):
-        if any((x.startswith('backend error') for x in n)):
-            pending.append((group, n))
-            continue
-        notes += n
-        use(group, ok)
-    for round_no in range(1, UNANSWERED_ROUNDS + 1):
+    groups = list(chunks(todo, budget))
+    offsets, lines = ([], [])
+    cursor = 0
+    for g in groups:
+        offsets.append(cursor)
+        if session:
+            lines.append([session.offset + 1 + body.count('\n', 0, l) for l, _ in spans[cursor:cursor + len(g)]])
+        cursor += len(g)
+    if session:
+        session.plan(groups, lines)
+
+    def ask(n, group):
+
+        def work():
+            if session and chunk_cache is not None:
+                changes = controller.recover(group, be, chunk_cache, session, n)
+                return evaluate(group, changes, lambda *args: session.change(n, *args), pdf_text)
+            return qc_chunk(group, be, chunk_cache) if chunk_cache is not None else qc_chunk(group, be)
+        try:
+            return session.run(n, work) if session else work()
+        except Exception as exc:
+            exc.request_anchor = group[0]
+            raise
+    replies = controller.schedule(groups, ask, QC_PARALLEL, session)
+    for _ in range(UNANSWERED_ROUNDS):
+        pending = [n for n, (_, notes) in enumerate(replies) if any((x.startswith('backend error') for x in notes))]
         if not pending:
             break
-        print(f'   qc: {len(pending)} chunk(s) got no answer; asking again in {UNANSWERED_WAIT}s (round {round_no}/{UNANSWERED_ROUNDS})', flush=True)
+        if session:
+            session.check()
+        print(f'   qc: {len(pending)} chunk(s) got no answer; asking again in {UNANSWERED_WAIT}s', flush=True)
         time.sleep(UNANSWERED_WAIT)
-        still = []
-        for group, ok, n in run([g for g, _ in pending]):
-            if any((x.startswith('backend error') for x in n)):
-                still.append((group, n))
-            else:
-                notes += n
-                use(group, ok)
-        pending = still
-    for _, n in pending:
-        notes += n
-    return (out_body, accepted, notes)
+        for n in pending:
+            replies[n] = ask(n, groups[n])
+    if session:
+        session.check()
+    edits, accepted, notes = ([], [], [])
+    for n, (ok, rejections) in enumerate(replies):
+        notes.extend(rejections)
+        for i, new in ok.items():
+            old = groups[n][i - 1]
+            l, r = spans[offsets[n] + i - 1]
+            if body[l:r] != old:
+                raise QCProtocolError('QC paragraph moved')
+            if pdf_text:
+                conflicts = [e for e in pdf_check(old, new, pdf_text, body[max(0, l - 300):l], body[r:r + 300]) if e[0] >= GUARD_MIN_CHARS]
+                if conflicts:
+                    size, before, after = conflicts[0]
+                    notes.append(f'rejected [pdf] ({len(conflicts)} span(s) away from the PDF text layer, e.g. {before[:60]!r} -> {after[:60]!r}, {size} chars)')
+                    if session:
+                        session.change(n, i, old, new, 'pdf')
+                    continue
+            if session:
+                session.change(n, i, old, new, '')
+            edits.append((l, r, new))
+            accepted.append(diff_words(old, new))
+    for l, r, new in sorted(edits, reverse=True):
+        body = body[:l] + new + body[r:]
+    if session:
+        session.ready(len(accepted), rejection_count(notes))
+    return (body, accepted, notes)

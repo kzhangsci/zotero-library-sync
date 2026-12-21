@@ -1,4 +1,4 @@
-# Library Sync standalone export; LicensePending. See release/BUILD.md.
+# Library Sync standalone export; Original source MIT; bundled distribution AGPL. See release/DISTRIBUTION_LICENSE.md.
 from __future__ import annotations
 import errno
 import hashlib
@@ -80,11 +80,13 @@ def global_limit() -> int:
     return positive_int(os.environ.get('GLM_MAX_CONCURRENCY') or 2, 'GLM_MAX_CONCURRENCY')
 
 @contextmanager
-def glm_slot(*, root: Path | None=None, limit: int | None=None, timeout: float | None=None):
+def glm_slot(*, root: Path | None=None, limit: int | None=None, timeout: float | None=None, check=None):
     root = ROOT if root is None else Path(root)
     limit = global_limit() if limit is None else positive_int(limit, 'limit')
     started, held = (time.monotonic(), None)
     while held is None:
+        if check:
+            check()
         remaining = None if timeout is None else max(0, timeout - (time.monotonic() - started))
         with_lock = FileLock(root / 'control.lock').acquire(remaining)
         try:
@@ -187,7 +189,7 @@ def run_cli(cmd, *, timeout, env):
 def _digest(value) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
 
-def qc_reply(prompt, backend, cache_dir, validate):
+def qc_reply(prompt, backend, cache_dir, validate, *, event=None):
     identity = backend.cache_identity
     key = _digest(['qc-reply-v1', cache_dir.name, identity, prompt])
     path = cache_dir / (key + '.json')
@@ -198,10 +200,17 @@ def qc_reply(prompt, backend, cache_dir, validate):
             if entry['key'] == key and entry['sha256'] == _digest([key, model, reply]) and isinstance(reply, str) and isinstance(model, str) and model.startswith(identity['provider'] + '/'):
                 validate(reply)
                 backend._mark(model)
+                if event:
+                    event('cache')
                 return reply
         except (OSError, ValueError, KeyError, TypeError, RuntimeError):
             pass
-        reply = backend.ask(prompt)
+        if event and getattr(type(backend), 'qc_recovery', False):
+            reply = backend.ask(prompt, qc_recovery=event)
+        else:
+            if event:
+                event('request')
+            reply = backend.ask(prompt)
         validate(reply)
         model = backend.last_response_model
         if model:

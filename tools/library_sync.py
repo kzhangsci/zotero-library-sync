@@ -1,4 +1,4 @@
-# Library Sync standalone export; LicensePending. See release/BUILD.md.
+# Library Sync standalone export; Original source MIT; bundled distribution AGPL. See release/DISTRIBUTION_LICENSE.md.
 from __future__ import annotations
 import argparse
 import concurrent.futures as cf
@@ -101,7 +101,7 @@ def watch_progress(run_id):
 def git(repo, *args):
     p = subprocess.run([str(GIT or 'git'), '-C', str(repo), *args], capture_output=True)
     if p.returncode:
-        raise RuntimeError(f"git {args[0]} failed: {p.stderr.decode('utf-8', 'replace')[:500]}")
+        raise RuntimeError(f'git {args[0]} failed: {p.stderr.decode('utf-8', 'replace')[:500]}')
     return p.stdout.decode('utf-8', 'strict')
 
 def dirty_paths(repo):
@@ -121,7 +121,12 @@ def dirty_paths(repo):
 @contextlib.contextmanager
 def guarded_file(path, *, writable=False, create=False, movable=False, delete_on_close=False):
     if os.name != 'nt':
-        raise RuntimeError('Automatic publication/commit requires Windows file sharing guards')
+        from library_platform import IS_MAC, posix_guard
+        if not IS_MAC:
+            raise RuntimeError('Unsupported operating system')
+        with posix_guard(path, writable=writable, create=create, delete_on_close=delete_on_close) as stream:
+            yield stream
+        return
     import ctypes
     from ctypes import wintypes
     import msvcrt
@@ -165,6 +170,9 @@ def freeze_files(expected):
         assert_hashes(expected, 'QA/frozen input')
 
 def scoped_commit(repo, paths, message, baseline_dirty=(), *, expected_hashes=None, guard=None):
+    if os.name != 'nt':
+        from library_platform import posix_commit
+        return posix_commit(repo, paths, message, baseline_dirty, expected_hashes=expected_hashes, guard=guard)
     if git(repo, 'diff', '--cached', '--name-only', '-z'):
         raise RuntimeError('Git index contains pre-existing staged work; commit stopped without changing it')
     changed = dirty_paths(repo)
@@ -196,6 +204,13 @@ def scoped_commit(repo, paths, message, baseline_dirty=(), *, expected_hashes=No
 
 @contextlib.contextmanager
 def workflow_lock(path=None):
+    if os.name != 'nt':
+        from library_platform import IS_MAC, posix_lock
+        if not IS_MAC:
+            raise RuntimeError('Unsupported operating system')
+        with posix_lock(path or RUNS / 'workflow.lock'):
+            yield
+        return
     import msvcrt
     path = Path(path or RUNS / 'workflow.lock')
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -215,6 +230,11 @@ def workflow_lock(path=None):
             msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
 
 def active_workers():
+    if os.name != 'nt':
+        from library_platform import IS_MAC, mac_workers
+        if not IS_MAC:
+            raise RuntimeError('Unsupported operating system')
+        return mac_workers()
     command = '@(Get-CimInstance Win32_Process -Filter "Name=\'python.exe\' OR Name=\'pythonw.exe\'" -ErrorAction Stop | Where-Object { $_.CommandLine -match \'(^|[\\\\/\\s"])(sync|sync_runner|intake_new)\\.py([\\s"]|$)\' } | Select-Object ProcessId,CommandLine) | ConvertTo-Json -Compress'
     result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', command], capture_output=True, encoding='utf-8', errors='replace', timeout=25, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     if result.returncode:
@@ -223,6 +243,9 @@ def active_workers():
     return data if isinstance(data, list) else [data]
 
 def release_legacy_paper_lock(path, *, own_pid=None):
+    if sys.platform == 'darwin':
+        from library_platform import reclaim_mac_step_lock
+        return reclaim_mac_step_lock(path)
     import ctypes
     import msvcrt
     from ctypes import wintypes
@@ -256,7 +279,7 @@ def release_legacy_paper_lock(path, *, own_pid=None):
 def assert_idle():
     processes = active_workers()
     locks = list((LIBRARY / 'papers').glob('*/.sync_*.lock'))
-    if not processes and os.name == 'nt':
+    if not processes and (os.name == 'nt' or sys.platform == 'darwin'):
         locks = [path for path in locks if not release_legacy_paper_lock(path)]
     if processes or locks:
         names = '，'.join((path.parent.name + '/' + path.name for path in locks[:3]))
@@ -290,7 +313,7 @@ def choose_items(client, keys='', since='', collection='', limit=0):
         cols = [x for x in client.list_all('collections') if x['data'].get('name') == collection]
         if len(cols) != 1:
             raise RuntimeError(f'需要唯一分类「{collection}」；首次请运行 tools/library_sync.ps1 -Setup -Apply')
-        selected = client.list_all(f"collections/{cols[0]['key']}/items/top")
+        selected = client.list_all(f'collections/{cols[0]['key']}/items/top')
     selected = [x for x in selected if not x['data'].get('deleted') and x['data'].get('itemType') not in ('attachment', 'annotation', 'note')]
     selected.sort(key=lambda x: (x['data'].get('dateAdded', ''), x['key']))
     if limit:
@@ -371,6 +394,10 @@ def ordinary_continue_receipts(paper, dirty, *, current_run_id=None):
             unexplained.append(rel)
     return (verified, unexplained)
 
+def issue_version(entry):
+    import hashlib
+    return hashlib.sha256(json.dumps(entry, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
 def make_plan(client, args):
     from library_intake import plan_item
     no_translate = getattr(args, 'no_translate', False)
@@ -380,7 +407,7 @@ def make_plan(client, args):
     if not any((args.keys, args.since, args.collection)):
         from library_discovery import discover
         discovery = discover(client, RUNS, args.limit, LIBRARY)
-        selected = discovery['selected']
+        selected = [] if getattr(args, 'scan_offset', 0) else discovery['selected']
     else:
         selected = choose_items(client, args.keys, args.since, args.collection, args.limit)
     refresh_source = getattr(args, 'refresh_source', False)
@@ -394,23 +421,54 @@ def make_plan(client, args):
         items = [plan_item(client, key, swap=args.swap) for key in selected]
     from library_control import held_items
     held = held_items(RUNS)
+    from library_issues import load as load_issues
+    manual_items = load_issues(RUNS).get('items', {})
     for paper in items:
+        paper['issue_snapshot'] = issue_version(manual_items.get(paper['key'], {}))
+        if manual_items.get(paper['key'], {}).get('status') == 'manual':
+            paper.setdefault('blocked', []).append('人工维护保护中；保留当前文件，请先在历史任务中撤销人工维护')
         if paper['key'] in held:
             paper.setdefault('blocked', []).append('已有暂停/恢复任务，请从任务记录继续：' + held[paper['key']])
+    preview_dirty = None
+    page_next = 0
+    if discovery and discovery.get('observed') and (not refresh_source):
+        limit = min(args.limit or 25, 25)
+        ordered = [row['key'] for row in discovery['observed']]
+        first = min(getattr(args, 'scan_offset', 0), len(ordered))
+        if first:
+            items = []
+        checked = {p['key'] for p in items}
+        for key in ordered[first:]:
+            if len(checked) >= 100 or sum((not p.get('blocked') for p in items)) >= limit:
+                break
+            if key in checked:
+                continue
+            p = plan_item(client, key, swap=args.swap)
+            p['issue_snapshot'] = issue_version(manual_items.get(key, {}))
+            if key in held or manual_items.get(key, {}).get('status') == 'manual':
+                p.setdefault('blocked', []).append('已有暂停任务或人工维护，请核对任务记录')
+            items.append(p)
+            checked.add(key)
+        discovery['selected'] = [p['key'] for p in items]
+        discovery['deferred'] = [p for p in discovery.get('deferred', []) if p['key'] not in set(ordered)] + [{**row, 'discovery_status': 'backlog', 'blocked': ['本页尚未检查，保留下一批']} for row in discovery['observed'] if row['key'] not in checked]
+        if first + len(checked) < len(ordered):
+            page_next = first + len(checked)
+    if (LIBRARY / '.git').exists() and any((not p.get('blocked') for p in items)):
+        _, preview_dirty, _ = index_preflight()
     if not refresh_source:
 
         def _has_fulltext(paper):
             folder = LIBRARY / 'papers' / paper['citekey']
-            return any(((folder / f"{paper['citekey']}_{suffix}.md").is_file() for suffix in ('EN', 'MD')))
+            return any(((folder / f'{paper['citekey']}_{suffix}.md').is_file() for suffix in ('EN', 'MD')))
         candidates = [p for p in items if not p.get('blocked') and p.get('citekey') and _has_fulltext(p)]
         if candidates:
-            dirty = dirty_paths(LIBRARY)
+            dirty = preview_dirty if preview_dirty is not None else dirty_paths(LIBRARY)
             import yaml
             for paper in candidates:
                 try:
                     verified, unexplained = ordinary_continue_receipts(paper, dirty)
                 except (OSError, ValueError, yaml.YAMLError) as error:
-                    paper.setdefault('blocked', []).append('文献目录有未提交原文但无法读取或解析（' + type(error).__name__ + ': ' + str(error)[:200] + '），保守暂缓；请人工检查或提交后重新预演：' + f"papers/{paper.get('citekey', '')}/。来源 PDF 未变；未改附件或文献")
+                    paper.setdefault('blocked', []).append('文献目录有未提交原文但无法读取或解析（' + type(error).__name__ + ': ' + str(error)[:200] + '），保守暂缓；请人工检查或提交后重新预演：' + f'papers/{paper.get('citekey', '')}/。来源 PDF 未变；未改附件或文献')
                     continue
                 if unexplained:
                     paper.setdefault('blocked', []).append('文献目录有未提交原文，且无法核实为本流水线上次未完成产物（需同条目、同来源 PDF 的独立历史运行收据且逐字节一致）；请人工审核或提交后重新预演：' + '; '.join(unexplained) + '。来源 PDF 未变；未改附件或文献')
@@ -421,9 +479,17 @@ def make_plan(client, args):
     for paper in items:
         apply_translation_policy(paper, plan)
     from model_api import load_config, validate_config
-    configured = load_config()
-    if configured is not None:
-        plan['model_config'] = validate_config(configured, required_roles=model_roles(plan))
+    if page_next:
+        plan['scan_next'] = page_next
+    preview_only = getattr(args, 'inspect_only', False) is True
+    try:
+        configured = load_config()
+        if configured is not None:
+            plan['model_config'] = validate_config(configured, required_roles=model_roles(plan))
+    except (RuntimeError, ValueError, OSError):
+        if not preview_only:
+            raise
+        configured = None
     if discovery is not None:
         plan['discovery'] = discovery
         plan['deferred'] = discovery['deferred'] + discovery.get('attention', []) + [p for p in items if p.get('blocked')]
@@ -432,7 +498,12 @@ def make_plan(client, args):
         from library_discovery import load, revision
         ledger = load(RUNS, seed_since=args.since)
         plan['discovery'] = {'mode': 'explicit_date', 'since': ledger['since'], 'seed_since': args.since, 'revision': revision(RUNS), 'observed': items}
-    if configured is not None and any((not p.get('blocked') for p in plan['items'])):
+    if discovery is None:
+        missing = [p for p in items if p.get('blocker_code') == 'missing_creator']
+        if missing:
+            plan['deferred'] = missing
+            plan['items'] = [p for p in items if p.get('blocker_code') != 'missing_creator']
+    if not preview_only and configured is not None and any((not p.get('blocked') for p in plan['items'])):
         from model_api import check_tongji_model_ids
         check_tongji_model_ids(plan['model_config'], model_roles(plan))
     return plan
@@ -440,31 +511,31 @@ def make_plan(client, args):
 def preview(plan):
     print(f'本次模式：{translation_mode(plan)}。')
     if plan.get('discovery'):
-        print(f"自动新增起点（UTC）：{plan['discovery']['since']}；不改变任何 Zotero 分类。")
-    print(f"命中 {len(plan['items'])} 篇；默认只预览。", flush=True)
+        print(f'自动新增起点（UTC）：{plan['discovery']['since']}；不改变任何 Zotero 分类。')
+    print(f'命中 {len(plan['items'])} 篇；默认只预览。', flush=True)
     for p in plan['items']:
-        print(f"\n{p['key']}  {p.get('citekey')}\n  {p.get('title', '')}", flush=True)
+        print(f'\n{p['key']}  {p.get('citekey')}\n  {p.get('title', '')}', flush=True)
         print(f'  {translation_mode(p)}')
         if p.get('source_continue_preview'):
             print('  来源未变：复用原文/笔记，仅补质检与缺失中译；不重新解析、不归档、不生成重复附件。')
-        print(f"  元数据：{p.get('metadata', {})}；附件动作：{len(p.get('actions', []))}")
+        print(f'  元数据：{p.get('metadata', {})}；附件动作：{len(p.get('actions', []))}')
         if p.get('metadata', {}).get('refresh'):
             print('  已审核源附件；BBT 刷新 citekey 后再生成并校验改名/两份制动作，当前不使用旧键构造目标路径。')
-            print('  源附件角色：' + ', '.join((f"{k}={v['role']}" for k, v in p.get('roles', {}).items())))
+            print('  源附件角色：' + ', '.join((f'{k}={v['role']}' for k, v in p.get('roles', {}).items())))
         for action in p.get('actions', []):
-            print(f"  - {action.get('action')} {action.get('oldName', '')} -> {action.get('newName', action.get('annotatedName', ''))}")
+            print(f'  - {action.get('action')} {action.get('oldName', '')} -> {action.get('newName', action.get('annotatedName', ''))}')
         for reason in p.get('blocked', []):
             print(f'  阻碍：{reason}')
         for warning in p.get('warnings', []):
             print(f'  注意：{warning}')
     for p in plan.get('deferred', []):
-        print(f"\n保留待办 {p['key']} {p.get('citekey', '')}：{'；'.join(p.get('blocked', []))}")
+        print(f'\n保留待办 {p['key']} {p.get('citekey', '')}：{'；'.join(p.get('blocked', []))}')
     if plan.get('model_config'):
         for role, label in (('qc', '质检'), ('zh', '翻译')):
             if role not in model_roles(plan):
                 continue
             profile = plan['model_config'][role]
-            print(f"  {label} API：{profile['provider']} / {profile['model']}；推理={profile['reasoning_effort']}")
+            print(f'  {label} API：{profile['provider']} / {profile['model']}；推理={profile['reasoning_effort']}')
     translation_step = ' → 按文献规则中译' if translation_enabled(plan) else ' → 源文模式'
     print(f'\n确认执行后：附件整理 → MinerU → 模型质检{translation_step} → 自动验收 → 索引 → 选择性提交；结果记录在任务状态与报告，不发送桌面通知。')
 
@@ -513,7 +584,7 @@ def fingerprint(paths):
 
 def paper_fingerprint(paper):
     folder = LIBRARY / 'papers' / paper['citekey']
-    paths = [folder / f"{paper['citekey']}_{suffix}.md" for suffix in ('EN', 'MD', 'ZH', 'Note')]
+    paths = [folder / f'{paper['citekey']}_{suffix}.md' for suffix in ('EN', 'MD', 'ZH', 'Note')]
     paths += [p for p in folder.rglob('*') if p.is_file() and (not p.name.startswith('.sync_'))]
     if any((not p.resolve().is_relative_to(folder.resolve()) for p in paths)):
         raise RuntimeError('Paper input escapes its folder')
@@ -528,7 +599,7 @@ def validate_completed_paper(paper):
     paper['qa'] = validate_paper(folder, paper['citekey'], paper['primary_pdf'], require_qc=True, require_translation=paper.get('require_translation', True))
     paper['require_translation'] = paper['qa'].get('metrics', {}).get('translation_required', paper.get('require_translation', True))
     if paper['qa']['ok']:
-        docs = {f"{paper['citekey']}_{suffix}.md": before[str(folder / f"{paper['citekey']}_{suffix}.md")] for suffix in ('EN', 'MD', 'ZH', 'Note') if before[str(folder / f"{paper['citekey']}_{suffix}.md")] is not None}
+        docs = {f'{paper['citekey']}_{suffix}.md': before[str(folder / f'{paper['citekey']}_{suffix}.md')] for suffix in ('EN', 'MD', 'ZH', 'Note') if before[str(folder / f'{paper['citekey']}_{suffix}.md')] is not None}
         if not docs or paper['qa']['metrics'].get('input_sha256') != docs:
             raise RuntimeError('QA input hashes missing or inconsistent; refusing completion')
         if paper_fingerprint(paper) != before:
@@ -610,51 +681,75 @@ def publish_indexes(staged, baseline, backup):
     return published
 
 def report_text(state):
-    lines = ['# 一键同步执行报告', '', f"- 任务：`{state['id']}`", f"- 状态：{state['status']}", f"- 开始：{state['started']}", f"- 结束：{state.get('finished', '')}", '- 模型：`bigmodel/glm-5.3-flash`（现有 max 推理配置；未绕过质检护栏）', f"- 分块并行：{state['chunk_parallel']}；全局 GLM 调用上限：2", '']
+    lines = ['# 一键同步执行报告', '', f'- 任务：`{state['id']}`', f'- 状态：{state['status']}', f'- 开始：{state['started']}', f'- 结束：{state.get('finished', '')}', '- 模型：`bigmodel/glm-5.3-flash`（现有 max 推理配置；未绕过质检护栏）', f'- 分块并行：{state['chunk_parallel']}；全局 GLM 调用上限：2', '']
     if state.get('model_config'):
         configs = state['model_config']
-        lines[6] = '- 模型（API，保留现有质检护栏）：' + '；'.join((f"{role}={configs[role]['provider']}/{configs[role]['model']} (effort={configs[role]['reasoning_effort']})" for role in model_roles(state)))
-        lines[7] = f"- 分块并行：{state['chunk_parallel']}；全局模型调用上限：2"
+        lines[6] = '- 模型（API，保留现有质检护栏）：' + '；'.join((f'{role}={configs[role]['provider']}/{configs[role]['model']} (effort={configs[role]['reasoning_effort']})' for role in model_roles(state)))
+        lines[7] = f'- 分块并行：{state['chunk_parallel']}；全局模型调用上限：2'
+    if state.get('index_timing_seconds'):
+        timings = state['index_timing_seconds']
+        labels = {'preflight': '准备', 'zotero': '读取及核验快照', 'build_and_validate': '生成与校验', 'publish': '发布与提交', 'verify_indexes': '复核现有索引'}
+        lines += ['- 索引用时  ' + '  ·  '.join((f'{v} {timings[k]:.2f} 秒' for k, v in labels.items() if k in timings))]
+    if 'unselected_count' in state:
+        lines += [f'- 本批未选入 {state['unselected_count']} 篇，单独保留待办。']
+    import library_qc
+    for paper in [*state.get('papers', []), *(r.get('paper') or {} for r in state.get('needs_action', []))]:
+        if not paper.get('log'):
+            continue
+        q = library_qc.progress(Path(paper['log']).parent, paper.get('key'))
+        if q.get('total') is not None:
+            lines.append(f'- {paper.get('citekey', '')}  英文质检 {q['completed']}/{q['total']} 块，缓存 {q['cached']}，请求 {q['requests']}，重试 {q['retries']}，拆分 {q['splits']}，写入 {(q['accepted'] if q.get('state') == 'written' else 0)} 段，拦截 {q['rejected']} 段。{library_qc.failure(q)} 分块及差异记录 `{q['report']}`')
     if state.get('worker_resume_of'):
-        lines += [f"- 继续暂停任务：`{state['worker_resume_of']}`；只补缺失步骤，未重新整理附件。", '']
+        lines += [f'- 继续暂停任务：`{state['worker_resume_of']}`；只补缺失步骤，未重新整理附件。', '']
     if state.get('recovered_from'):
-        lines += [f"- 遗留暂停恢复：原受阻任务 `{state['recovered_from']}`（证据核验通过后以新任务续跑；原记录未改动）。", '']
+        lines += [f'- 遗留暂停恢复：原受阻任务 `{state['recovered_from']}`（证据核验通过后以新任务续跑；原记录未改动）。', '']
     if state.get('model_config_source'):
-        lines += [f"- 恢复模型来源：{state['model_config_source']}" + ('（用户在预览冻结旧配置与新保存配置后显式选择）' if state['model_config_source'] == 'selected_saved' else '（沿用原任务冻结配置）'), '']
+        lines += [f'- 恢复模型来源：{state['model_config_source']}' + ('（用户在预览冻结旧配置与新保存配置后显式选择）' if state['model_config_source'] == 'selected_saved' else '（沿用原任务冻结配置）'), '']
     if state.get('status') == 'paused':
         lines += ['- 已在步骤边界暂停，已完成产物与源文件哈希保存；控制器退出后可安全关机。', '']
         if state.get('pause_failed_papers'):
             lines += ['- 暂停时以下文献未通过验收，已按原判定转入待处理（未伪装成已暂停/已完成，恢复时不会盲目重跑）：']
             for row in state['pause_failed_papers']:
-                lines.append(f"  - {row.get('citekey', row.get('key'))}：" + '；'.join(row.get('reasons', [])))
+                lines.append(f'  - {row.get('citekey', row.get('key'))}：' + '；'.join(row.get('reasons', [])))
             lines.append('')
     if state.get('resume_of'):
-        lines[6:8] = [f"- 仅恢复收尾，原任务：`{state['resume_of']}`；未调用论文 worker、MinerU 或 GLM。", f"- 人工审定清单：`{state.get('reviewed_changes') or '无'}`", f"- 收尾阶段：{state.get('finalize_phase', 'preflight')}"]
+        lines[6:8] = [f'- 仅恢复收尾，原任务：`{state['resume_of']}`；未调用论文 worker、MinerU 或 GLM。', f'- 人工审定清单：`{state.get('reviewed_changes') or '无'}`', f'- 收尾阶段：{state.get('finalize_phase', 'preflight')}']
     if 'translate' in state:
         lines += [f'- 本次模式：{translation_mode(state)}', '']
     for item in state.get('papers', []):
-        lines += [f"## {item.get('citekey', item.get('key'))}", '', f'- {translation_mode(item)}', '', '```json', json.dumps(item, ensure_ascii=False, indent=2), '```', '']
+        lines += [f'## {item.get('citekey', item.get('key'))}', '', f'- {translation_mode(item)}', '', '```json', json.dumps(item, ensure_ascii=False, indent=2), '```', '']
     if state.get('error'):
         lines += ['## 阻碍', '', state['error'], '']
     if state.get('deferred'):
         lines += ['## 未执行、保留待办', '']
         for item in state['deferred']:
-            lines.append(f"- {item['key']} {item.get('citekey', '')}：{'；'.join(item.get('blocked', []))}")
+            lines.append(f'- {item['key']} {item.get('citekey', '')}：{'；'.join(item.get('blocked', []))}')
         lines.append('')
     if state.get('needs_action'):
         lines += ['## 待处理清单（可在任务详情选择处置动作）', '']
         for row in state['needs_action']:
-            lines.append(f"- {row.get('citekey') or row.get('key', '')}：{'；'.join(row.get('reasons', []))}")
+            lines.append(f'- {row.get('citekey') or row.get('key', '')}：{'；'.join(row.get('reasons', []))}')
         lines.append('')
     for warning in state.get('warnings', []):
         lines += [f'- 注意：{warning}']
-    lines += ['', f"Library 提交：`{state.get('library_commit') or '无新提交'}`", '', '已有用户修改未提交；原始 PDF、批注和历史手稿未删除。', '全库快照读取不加文件锁；随后索引/提交期间，本批论文文件短暂只读。', '校验是确定性检查，不能替代对科学内容的人工审阅。']
+    lines += ['', f'Library 提交：`{state.get('library_commit') or '无新提交'}`', '', '已有用户修改未提交；原始 PDF、批注和历史手稿未删除。', '全库快照读取不加文件锁；随后索引/提交期间，本批论文文件短暂只读。', '校验是确定性检查，不能替代对科学内容的人工审阅。']
     return '\n'.join(lines) + '\n'
 
 def assert_unstaged():
     for repo in (LIBRARY, state_repo()):
         if git(repo, 'diff', '--cached', '--name-only', '-z'):
             raise RuntimeError('Git index contains pre-existing staged work; stopped before publication')
+
+def index_preflight():
+    from library_resume import verified_dirty_indexes
+    current = index_fingerprint()
+    dirty = dirty_paths(LIBRARY)
+    index_paths = {name for name in dirty if name.startswith('indexes/')}
+    if index_paths and (not verified_dirty_indexes(current, index_paths)):
+        listed = '、'.join(sorted(index_paths)[:5])
+        raise RuntimeError(f'索引改动无法与插件的发布记录核对。当前有 {len(index_paths)} 个未提交索引，包括 {listed}。请检查索引差异后重新预演。')
+    assert_unstaged()
+    return (current, dirty - index_paths, sorted(index_paths))
 
 def previous_generated_paths(state, before, dirty, frozen, source_map):
     candidates = {}
@@ -707,8 +802,19 @@ def previous_generated_paths(state, before, dirty, frozen, source_map):
         recovered.difference_update(tracked.split('\x00'))
     return recovered
 
-def finalize(client, state, run, *, frozen, before_index, before, owned, source_map, dirty, commit, env, checkpoint, verify_snapshot=None, extra_guard=None):
+def quarantine_paper(state, paper, reasons):
+    key, ck = (paper['key'], paper.get('citekey', ''))
+    paper['needs_action_reasons'] = reasons
+    state.setdefault('needs_action', []).append({'key': key, 'citekey': ck, 'reasons': reasons, 'paper': paper})
+    state['deferred'].append({'key': key, 'citekey': ck, 'blocked': reasons})
+    state['papers'] = [p for p in state['papers'] if p['key'] != key]
+    state['warnings'].append(f'{ck or key} 待处理：' + '；'.join(reasons))
+
+def finalize(client, state, run, *, frozen, before_index, before, owned, source_map, dirty, commit, env, checkpoint, verify_snapshot=None, extra_guard=None, closeout_index_paths=(), reuse_indexes=False):
     snapfile = run / 'snapshot.json'
+    folders = {LIBRARY / 'papers' / p['citekey'] for p in state['papers']}
+    if any((p.parent not in folders or str(p) not in frozen for p in owned)):
+        raise RuntimeError('收尾文件与本次验收凭据不一致，已停止发布索引')
 
     def check_papers():
         current = {}
@@ -719,15 +825,62 @@ def finalize(client, state, run, *, frozen, before_index, before, owned, source_
         assert_idle()
         if extra_guard:
             extra_guard()
+
+    def check_rows(rows):
+        verified = {}
+        for paper in state['papers']:
+            row = rows.get(paper['citekey'], {})
+            fields = ['pdf', 'full', 'note'] + (['zh'] if paper_translation_required(paper) else [])
+            if any((str(row.get(k)).lower() not in ('true', '1') for k in fields)):
+                raise RuntimeError(f'{paper['citekey']} 索引状态不完整：{row}')
+            if row.get('zotero_key') != paper['key']:
+                raise RuntimeError(f'{paper['citekey']} 索引条目与 Zotero 身份不符')
+            verified[paper['key']] = {k: row.get(k) for k in fields + ['zotero_key']}
+        return verified
+
+    def publish_receipts(verified, hashes):
+        for paper in state['papers']:
+            paper['index'] = verified[paper['key']]
+            paper['index_receipt'] = dict(run=state['id'], key=paper['key'], primary_key=paper['primary_key'], source_sha256=paper['source_sha256'], rows_sha256=hashes.get(str(LIBRARY / 'indexes' / 'status.csv')))
+    import library_index_cache as cache
+    index_started = time.monotonic()
     check_papers()
     assert_indexes(before_index)
     recovered = previous_generated_paths(state, before, dirty, frozen, source_map) if commit else set()
     state['finalize_phase'] = 'snapshot'
     checkpoint()
-    full_snapshot = live_snapshot(client.stable_snapshot())
+    preflight_done = time.monotonic()
+    cached = cache.load(run, client)
+    full_snapshot = cached[1] if cached else live_snapshot(client.stable_snapshot())
+    from library_resume import verify_identity
+    verify_identity(full_snapshot, state['papers'])
     if verify_snapshot:
         verify_snapshot(full_snapshot)
+    snapshot_done = time.monotonic()
+    timing = state['index_timing_seconds'] = {'snapshot': round(snapshot_done - index_started, 2)}
+
+    def check_revision():
+        if client.library_revision() != (full_snapshot['server_id'], full_snapshot['version']):
+            raise RuntimeError('索引核验期间 Zotero 库版本已变化，请重试单篇登记。')
+    timing.update(preflight=round(preflight_done - index_started, 2), zotero=round(snapshot_done - preflight_done, 2))
+    if cached and reuse_indexes and (not commit) and (not owned) and (before_index == cached[0]['indexes']):
+        with freeze_files(frozen), freeze_files(before_index):
+            rows = cache.matching_rows(LIBRARY, full_snapshot)
+            if rows is not None:
+                verified = check_rows(rows)
+                check_papers()
+                assert_indexes(before_index)
+                assert_unstaged()
+                check_revision()
+                publish_receipts(verified, before_index)
+                state.update(index_mode='reused', published_indexes=before_index, finalize_phase='finalized')
+                timing['verify_indexes'] = round(time.monotonic() - snapshot_done, 2)
+                checkpoint()
+                state['status'] = 'completed'
+                return
+    state['index_mode'] = 'cached_snapshot' if cached else 'rebuilt'
     save_json(snapfile, full_snapshot)
+    snapshot_hash = sha256(snapfile)
     state['finalize_phase'] = 'index_stage'
     checkpoint()
     with freeze_files(frozen):
@@ -751,15 +904,27 @@ def finalize(client, state, run, *, frozen, before_index, before, owned, source_
         live_keys = {x['data']['citationKey'] for x in full_snapshot['items'] if x['data'].get('citationKey') and x['data'].get('itemType') not in ('attachment', 'annotation', 'note')}
         if set(rows) != live_keys or len(rows) != len(records):
             raise RuntimeError('Full-library index is incomplete/duplicate or contains non-live items')
-        for p in state['papers']:
-            row = rows.get(p['citekey'], {})
-            fields = ['pdf', 'full', 'note'] + (['zh'] if paper_translation_required(p) else [])
-            if any((str(row.get(k)).lower() not in ('true', '1') for k in fields)):
-                raise RuntimeError(f"{p['citekey']} 索引状态不完整：{row}")
-            p['index'] = {k: row.get(k) for k in fields}
+        verified = check_rows(rows)
         assert_unstaged()
+        note_exclusions = set()
+        for paper in state['papers']:
+            note = LIBRARY / 'papers' / paper['citekey'] / f'{paper['citekey']}_Note.md'
+            if note not in owned:
+                continue
+            reanchored = paper.get('source_refresh', {}).get('reanchored', {})
+            if str(note) not in reanchored and (str(note) in before or not pristine_note(note, source_map[paper['key']])):
+                note_exclusions.add(note)
+                if str(note) not in before:
+                    state['warnings'].append(f'{note.name} 不是空白标准骨架；保留用户内容，不自动提交')
+        changed = {p.relative_to(LIBRARY).as_posix() for p in owned if frozen[str(p)] is not None and before.get(str(p)) != frozen[str(p)] and (p not in note_exclusions)}
+        index_changes = {(Path('indexes') / p.relative_to(staged)).as_posix() for p in staged.rglob('*') if p.is_file() and before_index.get(str(LIBRARY / 'indexes' / p.relative_to(staged))) != sha256(p)}
+        changed = sorted(changed - set(dirty) | recovered | index_changes | set(closeout_index_paths))
+        state['finalize'] = {'paper_paths': [str(p) for p in owned], 'commit_paths': changed, 'recovered_paths': sorted(recovered)}
+        check_revision()
         state['index_backup'] = str(run / 'index_backup')
         state['finalize_phase'] = 'publishing_indexes'
+        publish_started = time.monotonic()
+        timing['build_and_validate'] = round(publish_started - snapshot_done, 2)
         checkpoint()
         published = publish_indexes(staged, before_index, Path(state['index_backup']))
         state['published_indexes'] = published
@@ -771,18 +936,9 @@ def finalize(client, state, run, *, frozen, before_index, before, owned, source_
                 check_papers()
                 assert_indexes(published)
             final_guard()
-            note_exclusions = set()
-            for paper in state['papers']:
-                note = LIBRARY / 'papers' / paper['citekey'] / f"{paper['citekey']}_Note.md"
-                reanchored = paper.get('source_refresh', {}).get('reanchored', {})
-                if str(note) in before and str(note) not in reanchored or (str(note) not in reanchored and (not pristine_note(note, source_map[paper['key']]))):
-                    note_exclusions.add(note)
-                    if str(note) not in before:
-                        state['warnings'].append(f'{note.name} 不是空白标准骨架；保留用户内容，不自动提交')
-            changed = [p.relative_to(LIBRARY).as_posix() for p in owned if frozen[str(p)] is not None and before.get(str(p)) != frozen[str(p)] and (p not in note_exclusions)]
-            changed = sorted(set(changed) - set(dirty) | recovered)
-            changed += [Path(name).relative_to(LIBRARY).as_posix() for name, digest in published.items() if before_index.get(name) != digest]
-            state['finalize'] = {'paper_paths': [str(p) for p in owned], 'commit_paths': changed, 'recovered_paths': sorted(recovered)}
+            check_revision()
+            publish_receipts(verified, published)
+            checkpoint()
             if commit:
                 state['finalize_phase'] = 'library_commit_started'
                 checkpoint()
@@ -790,12 +946,21 @@ def finalize(client, state, run, *, frozen, before_index, before, owned, source_
             state['finalize_phase'] = 'finalized'
             checkpoint()
             final_guard()
+            check_revision()
             state['status'] = 'completed'
+    timing['publish'] = round(time.monotonic() - publish_started, 2)
+    try:
+        cache.record(run, full_snapshot, snapshot_hash, published, save_json)
+    except OSError:
+        state.setdefault('warnings', []).append('本次索引已完成。复用凭据未能保存，下次将重新核验。')
 
 def finish(state, run, report, *, commit, tools_dirty=(), discovery_ledger=None):
     state['finished'] = dt.datetime.now().isoformat(timespec='seconds')
     state['monitor_done'] = False
-    if state['status'] == 'completed' and state['deferred']:
+    selected = set(state.get('confirmed_keys', state.get('requested', [])))
+    selected.update((p['key'] for p in state.get('deferred', []) if p.get('intake_run_id') == state['id']))
+    state['unselected_count'] = len({p.get('key') for p in state['deferred']} - selected)
+    if state['status'] == 'completed' and (state.get('needs_action') or any((p.get('key') in selected for p in state['deferred']))):
         state['workflow_complete'] = True
         state['status'] = 'partial'
 
@@ -847,7 +1012,7 @@ def finish(state, run, report, *, commit, tools_dirty=(), discovery_ledger=None)
     persist_terminal()
     ok = state['status'] == 'completed'
     try:
-        notice = notify('文献同步完成' if ok else '文献同步已暂停' if state['status'] == 'paused' else '文献同步需要处理', f"{len(state['papers'])} 篇；{state['status']}。详情：{report.name}", report)
+        notice = notify('文献同步完成' if ok else '文献同步已暂停' if state['status'] == 'paused' else '文献同步需要处理', f'{len(state['papers'])} 篇；{state['status']}。详情：{report.name}', report)
         state['notification_requested'] = bool(notice.get('requested'))
         state['notification'] = notice
     except Exception as e:
@@ -855,7 +1020,7 @@ def finish(state, run, report, *, commit, tools_dirty=(), discovery_ledger=None)
         state['warnings'].append(f'通知记录失败：{e}')
     state['monitor_done'] = True
     persist_terminal()
-    print(f"{state['status']}: {report}", flush=True)
+    print(f'{state['status']}: {report}', flush=True)
     return 0 if state['status'] == 'completed' else 2
 
 def execute(client, plan):
@@ -872,8 +1037,8 @@ def _execute_locked(client, plan):
         raise RuntimeError('所选文献已有暂停/恢复任务；请继续原任务，不重新准备附件')
     run = RUNS / plan['id']
     run.mkdir(parents=True, exist_ok=True)
-    report = REPORTS / f"library_sync_{plan['id']}.md"
-    state = {'id': plan['id'], 'started': dt.datetime.now().isoformat(timespec='seconds'), 'status': 'running', 'papers': [], 'warnings': [], 'chunk_parallel': plan['chunk_parallel'], 'report': str(report), 'requested': [], 'translate': translate, 'deferred': plan.get('deferred', []), 'monitor_done': False, 'controller': progress.process_identity(os.getpid()), 'phase': 'preflight', 'control_schema': 1, 'commit': plan['commit'], 'workers': plan['workers'], 'planned_papers': [{k: p.get(k, '') for k in ('key', 'citekey', 'title')} for p in plan['items']]}
+    report = REPORTS / f'library_sync_{plan['id']}.md'
+    state = {'id': plan['id'], 'started': dt.datetime.now().isoformat(timespec='seconds'), 'status': 'running', 'papers': [], 'warnings': [], 'chunk_parallel': plan['chunk_parallel'], 'report': str(report), 'requested': [], 'translate': translate, 'confirmed_keys': [p['key'] for p in plan['items']], 'deferred': plan.get('deferred', []), 'monitor_done': False, 'controller': progress.process_identity(os.getpid()), 'phase': 'preflight', 'control_schema': 1, 'commit': plan['commit'], 'workers': plan['workers'], 'planned_papers': [{k: p.get(k, '') for k in ('key', 'citekey', 'title')} for p in plan['items']]}
     if plan.get('model_config'):
         from model_api import validate_config
         state['model_config'] = validate_config(plan['model_config'], required_roles=model_roles(plan))
@@ -884,6 +1049,22 @@ def _execute_locked(client, plan):
         progress_checkpoint(state, run)
     try:
         assert_idle()
+        from library_issues import load as load_issues, assert_automatic_allowed
+        ledger = load_issues(RUNS).get('items', {})
+        allowed = []
+        for p in plan['items']:
+            issue = ledger.get(p['key'], {})
+            if issue.get('status') == 'manual' or ('issue_snapshot' in p and p['issue_snapshot'] != issue_version(issue)) or ((plan.get('discovery') or {}).get('mode') == 'automatic' and issue.get('status') in ('complete', 'excluded', 'deferred', 'snoozed')):
+                state['deferred'].append(dict(key=p['key'], citekey=p.get('citekey', ''), discovery_status='attention', blocked=['处置或登记状态已变，保留人工维护和待办，请重新预演'], intake_run_id=state['id']))
+            else:
+                allowed.append(p)
+        if len(allowed) != len(plan['items']):
+            plan = {**plan, 'items': allowed, 'deferred': list(state['deferred'])}
+            if 'item_translation' in plan:
+                plan['item_translation'] = {p['key']: plan['item_translation'][p['key']] for p in allowed}
+            if not allowed:
+                raise RuntimeError('处置或登记状态已变化，请重新预演，未修改任何文献')
+        assert_automatic_allowed(RUNS, plan['items'])
         save_json(run / 'execution_plan.json', plan)
         if plan.get('model_config'):
             from model_api import check_tongji_model_ids, validate_config
@@ -900,11 +1081,7 @@ def _execute_locked(client, plan):
         blocked = [p for p in plan['items'] if p.get('blocked')]
         if blocked:
             raise RuntimeError('存在阻碍，整批未写入：' + '; '.join((str(p['blocked']) for p in blocked)))
-        dirty = dirty_paths(LIBRARY)
-        if any((p.startswith('indexes/') for p in dirty)):
-            raise RuntimeError('indexes 有预存未提交修改，自动重建会覆盖它；请先检查')
-        assert_unstaged()
-        before_index = index_fingerprint()
+        before_index, dirty, closeout_index_paths = index_preflight()
         tools_dirty = dirty_paths(state_repo())
         checkpoint()
         refresh_before = {}
@@ -955,15 +1132,26 @@ def _execute_locked(client, plan):
                     value['redo_required'] = False
             else:
                 value = apply_item(client, p, swap=plan['swap'])
+            missing_creator = value.get('blocker_code') == 'missing_creator' and value.get('status') == 'blocked'
+            if value.get('key') != p['key']:
+                raise RuntimeError('Intake result does not match the approved item')
+            if missing_creator or (value.get('intake_recheck') is True and (not p.get('refresh_source')) and (not plan['swap']) and (value.get('status') in ('failed', 'blocked'))):
+                reasons = value.get('blocked') or [value['error']]
+                state['deferred'].append({**value, 'title': p.get('title', ''), 'blocked': reasons, 'intake_run_id': state['id']})
+                state['requested'].remove(p['key'])
+                checkpoint()
+                continue
             apply_translation_policy(value, plan, p.get('parent', {}))
             state['papers'].append(value)
             checkpoint()
             if value.get('status') != 'applied' or value.get('blocked') or value.get('redo_required'):
-                raise RuntimeError(f"{p['key']} 附件/元数据未验收或需明确重跑：{value}")
-            if value.get('key') != p['key'] or (not p.get('metadata', {}).get('refresh') and value.get('citekey') != p['citekey']):
+                raise RuntimeError(f'{p['key']} 附件/元数据未验收或需明确重跑：{value}')
+            if not p.get('metadata', {}).get('refresh') and value.get('citekey') != p['citekey']:
                 raise RuntimeError('Intake result does not match the approved item/citekey')
             if p['key'] in continue_verified:
                 value['source_continue'] = {'same_source': True, 'verified_uncommitted': sorted(continue_verified[p['key']])}
+        if not state['papers']:
+            raise RuntimeError('本批文献均在附件准备前暂缓，请按逐篇提示修订后重新检测')
         state.update(phase='worker_snapshot', current_key=None)
         checkpoint()
         scoped_items = []
@@ -995,10 +1183,10 @@ def _execute_locked(client, plan):
                     front = yaml.safe_load(text.split('---', 2)[1]) if text.startswith('---') else {}
                     if not isinstance(front, dict) or not front.get('qc'):
                         raise RuntimeError(f'{ck} 未质检原文有用户修改，不自动覆盖')
-        owned = [LIBRARY / 'papers' / p['citekey'] / f"{p['citekey']}_{s}.md" for p in state['papers'] for s in ('EN', 'MD', 'ZH', 'Note')]
+        owned = [LIBRARY / 'papers' / p['citekey'] / f'{p['citekey']}_{s}.md' for p in state['papers'] for s in ('EN', 'MD', 'ZH', 'Note')]
         before = fingerprint(owned)
         before.update({str(p): refresh_before[str(p)] for p in owned if str(p) in refresh_before})
-        state['baseline'] = {'schema': 1, 'library_dirty': sorted(dirty), 'tools_dirty': sorted(tools_dirty), 'before': before, 'before_index': before_index, 'owned': [str(p) for p in owned]}
+        state['baseline'] = {'schema': 1, 'library_dirty': sorted(dirty), 'tools_dirty': sorted(tools_dirty), 'before': before, 'before_index': before_index, 'owned': [str(p) for p in owned], 'closeout_index_paths': closeout_index_paths}
         checkpoint()
         frozen = {}
         env = os.environ.copy()
@@ -1036,9 +1224,9 @@ def _execute_locked(client, plan):
                 checkpoint()
                 qa_before = validate_completed_paper(p)
                 p['progress_phase'] = 'validated' if p['qa']['ok'] else 'failed'
-                if p['qa']['ok']:
+                if p['qa']['ok'] and p['exit_code'] == 0:
                     folder = LIBRARY / 'papers' / p['citekey']
-                    note = str(folder / f"{p['citekey']}_Note.md")
+                    note = str(folder / f'{p['citekey']}_Note.md')
                     expected_note = p.get('source_refresh', {}).get('reanchored', {}).get(note, before.get(note))
                     if note in before and expected_note != qa_before[note]:
                         raise RuntimeError('Existing user Note changed during workers; never auto-commit it')
@@ -1047,20 +1235,25 @@ def _execute_locked(client, plan):
                     frozen.update(qa_before)
                     state['qa_frozen'] = dict(frozen)
                 checkpoint()
-        from library_control import seal_pause, finalize_barrier
+        from library_control import seal_pause, finalize_barrier, paper_failure_reasons
         if not finalize_barrier(state, run, checkpoint):
             seal_pause(state, run)
             return finish(state, run, report, commit=False, tools_dirty=tools_dirty, discovery_ledger=discovery_ledger)
-        if not all((p.get('exit_code') in (0, 75) for p in state['papers'])):
-            raise RuntimeError('worker 失败；未将失败伪装成暂停')
-        bad = [p for p in state['papers'] if p['exit_code'] == 0 and (not p.get('qa', {}).get('ok'))]
-        if bad:
-            state['phase'] = 'qa'
-            checkpoint()
-            raise RuntimeError('产物验收未通过；未重建索引/提交；详见各篇 qa 和日志')
-        if any((p['exit_code'] for p in state['papers'])):
+        if any((p['exit_code'] == 75 for p in state['papers'])):
             raise RuntimeError('worker 暂停但缺少暂停请求；未重建索引/提交')
-        finalize(client, state, run, frozen=frozen, before_index=before_index, before=before, owned=owned, source_map=source_map, dirty=dirty, commit=plan['commit'], env=env, checkpoint=checkpoint)
+        failed = [p for p in state['papers'] if p['exit_code'] != 0 or p.get('qa', {}).get('ok') is not True]
+        if failed and len(failed) == len(state['papers']):
+            state['phase'] = 'qa'
+            first = failed[0]
+            reason = '，'.join(paper_failure_reasons(first))
+            raise RuntimeError(f'本批 {len(failed)} 篇均需处理。{first['citekey']}：{reason}。可在任务页打开每篇的详情。')
+        for p in failed:
+            quarantine_paper(state, p, paper_failure_reasons(p))
+        if failed:
+            healthy = {p['citekey'] for p in state['papers']}
+            owned = [path for path in owned if path.parent.name in healthy]
+            checkpoint()
+        finalize(client, state, run, frozen=frozen, before_index=before_index, before=before, owned=owned, source_map=source_map, dirty=dirty, commit=plan['commit'], env=env, checkpoint=checkpoint, closeout_index_paths=closeout_index_paths)
     except Exception as e:
         state['status'] = 'blocked'
         state['error'] = f'{type(e).__name__}: {e}'
@@ -1082,7 +1275,7 @@ def setup(client, apply=False):
 def confirm_background(plan):
     translation_enabled(plan)
     if not plan['items']:
-        print(f"暂无可执行条目；保留 {len(plan.get('deferred', []))} 篇待办。未启动后台任务，未写入确认计划或台账。", flush=True)
+        print(f'暂无可执行条目；保留 {len(plan.get('deferred', []))} 篇待办。未启动后台任务，未写入确认计划或台账。', flush=True)
         return 2
     if any((p.get('blocked') for p in plan['items'])):
         print('预检未通过：请查看上述阻碍。未启动后台任务，未写入确认计划或台账。', flush=True)

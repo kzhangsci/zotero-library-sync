@@ -79,7 +79,7 @@ class Element {
   getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
   removeAttribute(k) { delete this.attrs[k]; }
   scrollIntoView(options) { this.scrollOptions = options; }
-  focus(options) { this.focusOptions = options; }
+  focus(options) { this.focusOptions = options; if (this.ownerDocument) this.ownerDocument.activeElement = this; }
   addEventListener(name, fn) { if (!this.listeners.has(name)) this.listeners.set(name, new Set()); this.listeners.get(name).add(fn); }
   removeEventListener(name, fn) { this.listeners.get(name)?.delete(fn); }
   async emit(name, data = {}) {
@@ -127,6 +127,9 @@ function ui(f = fixture()) {
     createClient: () => new Bridge.Client(f.io, () => saved),
     getSelection: () => ({ items: [{ key: "ABCDEFG2", title: "当前条目" }], ignored: 0 }), panelClosed() {} };
   const controller = new Panel.Controller(window, host, f.client);
+  // Existing flow tests auto-answer the custom confirmation; dedicated dialog
+  // tests below restore the real method and operate its actual controls.
+  controller.confirmAction = async spec => window.confirm(spec.title + "\n" + spec.summary);
   return { f, controller, window, host, doc, intervals, timeouts, el: id => doc.getElementById(id) };
 }
 module.exports = { Bridge, Panel, ROOT, OP, RUN, PATHS, TOKEN, MANIFEST, fixture, ui, Element, Document };
