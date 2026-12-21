@@ -1,4 +1,4 @@
-# Library Sync standalone export; LicensePending. See release/BUILD.md.
+# Library Sync standalone export; Original source MIT; bundled distribution AGPL. See release/DISTRIBUTION_LICENSE.md.
 from __future__ import annotations
 import copy
 import ipaddress
@@ -11,6 +11,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from library_platform import secret_suffix
 from types import MappingProxyType
 from urllib.parse import urlsplit, urlunsplit
 import requests
@@ -20,7 +21,7 @@ import model_catalog
 from glm_concurrency import FileLock, glm_slot
 from zotero_local import _atomic_bytes, _dpapi
 from library_paths import REPO, SECRETS
-DEFAULT_CONFIG = SECRETS / 'model_api.dpapi'
+DEFAULT_CONFIG = SECRETS / ('model_api' + secret_suffix())
 ENDPOINTS = MappingProxyType({'glm': 'https://open.bigmodel.cn/api/paas/v4/chat/completions', 'deepseek': 'https://api.deepseek.com/chat/completions', 'tongji': 'https://agi.tongji.edu.cn/v1/chat/completions'})
 MODEL_ENDPOINTS = MappingProxyType({'deepseek': 'https://api.deepseek.com/models', 'tongji': 'https://agi.tongji.edu.cn/v1/models'})
 TONGJI_HOSTS = frozenset({'agi.tongji.edu.cn', 'llmapi.tongji.edu.cn'})
@@ -28,135 +29,6 @@ GLM_CODING_BASE_URL = 'https://open.bigmodel.cn/api/coding/paas/v4'
 TOKEN_LIMITS = MappingProxyType({'glm': 131072, 'deepseek': 393216, 'tongji': 1048576})
 BASE_URLS = MappingProxyType({p: url.removesuffix('/chat/completions') for p, url in ENDPOINTS.items()})
 ZCODE_PROVIDER = 'zcode'
-ZCODE_MODELS = ('glm-5.3', 'glm-5.3-flash')
-ZCODE_PLANS = ('coding', 'start')
-ZCODE_CODING_PROVIDER_ID = 'bigmodel'
-ZCODE_START_PROVIDER_KEY = 'builtin:bigmodel-start-plan'
-ZCODE_EFFORTS = frozenset({'default', 'low', 'high', 'max'})
-ZCODE_LEVELS = frozenset({'low', 'high', 'max'})
-ZCODE_MAX_TOKENS = 128000
-ZCODE_CLI_CODING_ENDPOINT = 'https://open.bigmodel.cn/api/anthropic'
-ZCODE_REASON_CODES = frozenset({'cli_adapter_unavailable', 'cli_executable_unavailable', 'cli_config_unreadable', 'provider_absent', 'provider_config_unsupported', 'provider_models_unreadable', 'login_route_unavailable', 'start_route_not_implemented'})
-
-def zcode_available():
-    import glm_client
-    return 'zcode CLI' in (glm_client.__doc__ or '')
-
-def zcode_executable():
-    import shutil
-    located = shutil.which('zcode.cmd')
-    if located:
-        return located
-    fallback = Path.home() / 'AppData' / 'Roaming' / 'npm' / 'zcode.cmd'
-    return str(fallback) if fallback.is_file() else ''
-
-def zcode_logged_in():
-    if not zcode_available():
-        return False
-    try:
-        path = Path.home() / '.zcode' / 'v2' / 'credentials.json'
-        if not path.is_file() or path.stat().st_size > 65536:
-            return False
-        document = jsonlib.loads(path.read_text(encoding='utf-8'))
-        return isinstance(document, dict) and 'oauth:bigmodel:access_token' in document
-    except (OSError, ValueError, RuntimeError):
-        return False
-
-def _zcode_model_metadata(entry):
-    result = {}
-    if not isinstance(entry, dict):
-        return result
-    reasoning = entry.get('reasoning')
-    if isinstance(reasoning, dict):
-        levels = reasoning.get('levels')
-        if not isinstance(levels, list):
-            levels = reasoning.get('variants')
-        if isinstance(levels, list) and 0 < len(levels) <= MAX_EFFORT_LEVELS and all((type(v) is str and _EFFORT.fullmatch(v) for v in levels)):
-            ordered = list(dict.fromkeys(levels))
-            result['effort_levels'] = ordered
-            default = reasoning.get('defaultLevel')
-            if not (type(default) is str and default in ordered):
-                default = reasoning.get('defaultVariant')
-            if type(default) is str and default in ordered:
-                result['default_effort'] = default
-    limit = entry.get('limit')
-    if isinstance(limit, dict):
-        output = limit.get('output')
-        if type(output) is int and 0 < output <= 2 ** 31 - 1:
-            result['max_output_tokens'] = output
-    return result
-
-def _bounded_json_read(path, limit=262144):
-    path = Path(path)
-    if not path.is_file() or path.stat().st_size > limit:
-        raise ValueError('bounded read rejected')
-    return jsonlib.loads(path.read_text(encoding='utf-8'))
-
-def zcode_route_report(cli_path=None, v2_path=None):
-    report = {plan: {'supported': False, 'reason': 'start_route_not_implemented' if plan == 'start' else 'login_route_unavailable', 'provider_id': ZCODE_CODING_PROVIDER_ID if plan == 'coding' else ZCODE_START_PROVIDER_KEY, 'models': {}} for plan in ZCODE_PLANS}
-    if not zcode_available():
-        for row in report.values():
-            row['reason'] = 'cli_adapter_unavailable'
-        return report
-    if not zcode_executable():
-        for row in report.values():
-            row['reason'] = 'cli_executable_unavailable'
-        return report
-    home = Path.home() / '.zcode'
-    cli = home / 'cli' / 'config.json' if cli_path is None else Path(cli_path)
-    v2 = home / 'v2' / 'config.json' if v2_path is None else Path(v2_path)
-    try:
-        provider = _bounded_json_read(cli).get('provider', {}).get(ZCODE_CODING_PROVIDER_ID)
-        if not isinstance(provider, dict) or not isinstance(provider.get('models'), dict) or (not provider['models']):
-            report['coding']['reason'] = 'provider_absent'
-        else:
-            options = provider.get('options')
-            api_key = options.get('apiKey') if isinstance(options, dict) else Ellipsis
-            headers = provider.get('headers')
-            official = provider.get('kind') == 'anthropic' and isinstance(options, dict) and (options.get('baseURL') == ZCODE_CLI_CODING_ENDPOINT) and (options.get('apiKeyRequired') is True) and (api_key is None or api_key == '') and (not (isinstance(headers, dict) and headers))
-            if not official:
-                report['coding']['reason'] = 'provider_config_unsupported'
-            else:
-                models = {}
-                for name, entry in provider['models'].items():
-                    identifier = str(name).lower()
-                    if _MODEL_ID.fullmatch(identifier) and '://' not in identifier:
-                        models[identifier] = _zcode_model_metadata(entry)
-                if models:
-                    report['coding']['models'] = models
-                else:
-                    report['coding']['reason'] = 'provider_models_unreadable'
-    except (OSError, ValueError):
-        report['coding']['reason'] = 'cli_config_unreadable'
-    try:
-        entry = _bounded_json_read(v2).get('provider', {}).get(ZCODE_START_PROVIDER_KEY)
-        if isinstance(entry, dict) and isinstance(entry.get('models'), dict):
-            app_models = []
-            for name in entry['models']:
-                identifier = str(name).lower()
-                if _MODEL_ID.fullmatch(identifier) and '://' not in identifier:
-                    app_models.append(identifier)
-            if app_models:
-                report['start']['app_models'] = app_models[:MAX_MODELS]
-    except (OSError, ValueError):
-        pass
-    return report
-
-def zcode_plan_models(plan, report=None):
-    if plan not in ZCODE_PLANS:
-        return ()
-    report = zcode_route_report() if report is None else report
-    row = report.get(plan)
-    models = row.get('models') if isinstance(row, dict) else None
-    if not isinstance(models, dict) or not models:
-        return ()
-    if plan == 'coding':
-        return tuple((model for model in ZCODE_MODELS if model in models))
-    return tuple(models)
-
-def zcode_plan_summary(cli_path=None, v2_path=None):
-    report = zcode_route_report(cli_path, v2_path)
-    return {plan: {'supported': row['supported'], 'reason': row['reason'], 'provider_id': row['provider_id'], 'models': list(row['models'])} for plan, row in report.items()}
 PROTOCOL = 'openai_chat_completions'
 GLM_MODEL_CANDIDATES = model_catalog.GLM_MODEL_CANDIDATES
 GLM_MODEL_REFERENCE = model_catalog.GLM_CHAT_DOCUMENT
@@ -217,9 +89,7 @@ def _provider(value):
     if not isinstance(value, str):
         raise ConfigError('invalid_provider')
     if value == ZCODE_PROVIDER:
-        if not zcode_available():
-            raise ConfigError('zcode_adapter_unavailable')
-        return value
+        raise ConfigError('zcode_route_unavailable')
     if value not in ENDPOINTS:
         raise ConfigError('invalid_provider')
     return value
@@ -308,26 +178,21 @@ def _extra_body(value):
         pass
     raise ConfigError('invalid_extra_body')
 
-def _profile(value, *, for_models=False):
+def _profile(value, *, for_models=False, allow_retired=False):
     if not isinstance(value, Mapping) or set(value) - _PROFILE_FIELDS:
         raise ConfigError('invalid_profile_fields')
-    provider = _provider(value.get('provider'))
+    provider = value.get('provider')
+    if provider != ZCODE_PROVIDER or not allow_retired:
+        provider = _provider(provider)
     model = value.get('model', '')
     model = '' if for_models and type(model) is str and (not model.strip()) else _model(model)
     effort = value.get('reasoning_effort', 'default')
     if type(effort) is not str or not _EFFORT.fullmatch(effort):
         raise ConfigError('invalid_reasoning_effort')
     if provider == ZCODE_PROVIDER:
-        if set(value) & _V2_FIELDS:
-            raise ConfigError('zcode_no_endpoint_fields')
-        plan = value.get('plan', 'coding')
-        if plan not in ZCODE_PLANS:
-            raise ConfigError('zcode_unknown_plan')
-        if effort not in ZCODE_EFFORTS:
-            raise ConfigError('zcode_effort_level')
-        if model and model not in ZCODE_MODELS:
-            raise ConfigError('zcode_unknown_model')
-        return {'provider': provider, 'plan': plan, 'model': model, 'reasoning_effort': effort, 'timeout': _integer(value.get('timeout', 1500), 1500, 'invalid_timeout'), 'max_tokens': _integer(value.get('max_tokens', ZCODE_MAX_TOKENS), ZCODE_MAX_TOKENS, 'invalid_max_tokens')}
+        if set(value) & _V2_FIELDS or value.get('plan', 'coding') not in ('coding', 'start') or (value.get('plan', 'coding') == 'coding' and model not in ('glm-5.3', 'glm-5.3-flash')):
+            raise ConfigError('invalid_retired_profile')
+        return {'provider': provider, 'model': model, 'plan': value.get('plan', 'coding'), 'reasoning_effort': effort, 'timeout': _integer(value.get('timeout', 1500), 1500, 'invalid_timeout'), 'max_tokens': _integer(value.get('max_tokens', 32768), 128000, 'invalid_max_tokens')}
     if 'plan' in value:
         raise ConfigError('plan_zcode_only')
     normalized = {'provider': provider, 'model': model, 'reasoning_effort': effort, 'timeout': _integer(value.get('timeout', 1500), 1500, 'invalid_timeout'), 'max_tokens': _integer(value.get('max_tokens', 32768), TOKEN_LIMITS[provider], 'invalid_max_tokens')}
@@ -372,18 +237,16 @@ def validate_profile(profile, *, for_models=False):
 
 def profile_defaults():
     defaults = {provider: _profile({'provider': provider, 'model': '', 'protocol': PROTOCOL, 'base_url': GLM_CODING_BASE_URL if provider == 'glm' else BASE_URLS[provider], 'max_tokens': 32768 if provider == 'tongji' else TOKEN_LIMITS[provider], 'reasoning_effort': 'high', 'thinking': 'default' if provider == 'tongji' else 'enabled'}, for_models=True) for provider in ENDPOINTS}
-    if zcode_available():
-        defaults[ZCODE_PROVIDER] = _profile({'provider': ZCODE_PROVIDER, 'model': '', 'plan': 'coding', 'max_tokens': ZCODE_MAX_TOKENS, 'reasoning_effort': 'high'}, for_models=True)
     return defaults
 
 def _verified_capabilities(profile, details=None):
     selected = _profile(profile, for_models=True)
     model = selected['model']
     kind = _catalog_endpoint_kind(selected['provider'], selected)
-    if kind == 'coding_plan' and model not in model_catalog.GLM_CODING_CANDIDATES:
-        return None
     metadata = details if isinstance(details, Mapping) else {}
     if metadata.get('endpoint_kind', kind) != kind or (kind == 'custom' and metadata.get('source') in ('official_docs', 'official_cache', 'bundled_catalog')):
+        return None
+    if kind == 'coding_plan' and model not in model_catalog.GLM_CODING_CANDIDATES and (not (metadata.get('endpoint_kind') == kind and model in (metadata.get('models') or []))):
         return None
     reference = metadata.get('reference')
     if metadata.get('source') == 'provider_api' and reference != _profile_urls(selected['provider'], selected)[1]:
@@ -475,7 +338,7 @@ def validate_config(config, require_credentials=False, *, key_store=None, path=N
         raise ConfigError('invalid_config_fields')
     if type(config['schema']) is not int or config['schema'] != 1:
         raise ConfigError('unsupported_config_schema')
-    normalized = {'schema': 1, 'qc': _profile(config['qc']), 'zh': _profile(config['zh'])}
+    normalized = {'schema': 1, **{role: _profile(config[role], allow_retired=True) for role in ('qc', 'zh')}}
     if not isinstance(required_roles, (tuple, list)) or not required_roles or any((role not in ('qc', 'zh') for role in required_roles)):
         raise ConfigError('invalid_required_roles')
     if require_credentials:
@@ -518,6 +381,7 @@ class DPAPIConfigStore:
 
     def save(self, config, keys=None):
         normalized = validate_config(config)
+        assert_callable_routes(normalized, ('qc', 'zh'))
         return self._save(normalized, keys, replace_config=True)
 
     def save_keys(self, keys):
@@ -552,13 +416,12 @@ def public_config(*, path=None, key_store=None):
     document = _store(key_store, path).load()
     config = None if document is None or document['config'] is None else validate_config(document['config'])
     credentials = {p: bool(document and document['keys'].get(p)) for p in ENDPOINTS}
-    if zcode_available():
-        credentials[ZCODE_PROVIDER] = zcode_logged_in()
-    configured = config is not None and all((credentials[config[r]['provider']] for r in ('qc', 'zh')))
+    configured = config is not None and all((credentials.get(config[r]['provider'], False) for r in ('qc', 'zh')))
     return {'configured': configured, 'config': config, 'credentials': credentials}
 
 def save_config(config, keys=None, *, path=None, key_store=None):
     normalized = validate_config(config)
+    assert_callable_routes(normalized, ('qc', 'zh'))
     return _store(key_store, path).save(normalized, keys)
 
 def save_keys(keys, *, path=None, key_store=None):
@@ -840,9 +703,7 @@ class APIBackend:
         self._profile = MappingProxyType(normalized)
         self._role, self.log = (role, log)
         self._model = normalized['provider'] + '/' + normalized['model']
-        identity = {'adapter': 'model_api', 'schema': 1, 'provider': normalized['provider'], 'endpoint': 'zcode-cli' if normalized['provider'] == ZCODE_PROVIDER else _profile_urls(normalized['provider'], normalized)[0], 'model': normalized['model'], 'reasoning_effort': normalized['reasoning_effort'], 'max_tokens': normalized['max_tokens'], 'timeout': normalized['timeout'], 'role': role}
-        if normalized['provider'] == ZCODE_PROVIDER:
-            identity.update(plan=normalized['plan'], reasoning_level=normalized['reasoning_effort'] if normalized['reasoning_effort'] in ZCODE_LEVELS else '')
+        identity = {'adapter': 'model_api', 'schema': 1, 'provider': normalized['provider'], 'endpoint': _profile_urls(normalized['provider'], normalized)[0], 'model': normalized['model'], 'reasoning_effort': normalized['reasoning_effort'], 'max_tokens': normalized['max_tokens'], 'timeout': normalized['timeout'], 'role': role}
         if 'protocol' in normalized:
             identity.update({name: normalized[name] for name in _V2_FIELDS if name != 'extra_body'})
             identity.update(schema=2, extra_body=jsonlib.dumps(normalized['extra_body'], sort_keys=True, separators=(',', ':'), ensure_ascii=True))
@@ -881,9 +742,6 @@ class APIBackend:
     def last_response_model(self):
         return getattr(self._response_local, 'model', None)
 
-    def _ask_zcode(self, prompt, p):
-        raise ConfigError('zcode_route_unavailable') from None
-
     def _mark(self, model):
         if not isinstance(model, str):
             raise ConfigError('invalid_usage_model')
@@ -902,8 +760,6 @@ class APIBackend:
         if not isinstance(prompt, str) or not prompt.strip():
             raise ConfigError('invalid_prompt')
         p = self._profile
-        if p['provider'] == ZCODE_PROVIDER:
-            return self._ask_zcode(prompt, p)
         payload = {'model': p['model'], 'messages': [{'role': 'user', 'content': prompt}], 'stream': False, 'max_tokens': p['max_tokens']}
         payload = {'model': p['model'], 'messages': [{'role': 'user', 'content': prompt}], 'stream': False, 'max_tokens': p['max_tokens']}
         effort = p['reasoning_effort']
@@ -962,10 +818,7 @@ def test_connection(provider=None, model=None, reasoning_effort=None, *, profile
             reasoning_effort = selected.get('reasoning_effort', 'default')
         selected['reasoning_effort'] = reasoning_effort
         selected = _profile(selected)
-    if selected['provider'] == ZCODE_PROVIDER:
-        selected.update(timeout=min(selected['timeout'], 300))
-    else:
-        selected.update(timeout=min(selected['timeout'], 60), max_tokens=min(selected['max_tokens'], 1024))
+    selected.update(timeout=min(selected['timeout'], 60), max_tokens=min(selected['max_tokens'], 1024))
     backend = APIBackend(selected, role, log=None, key_store=store, transport=transport, slot_root=slot_root, sleep=sleep)
     backend.ask('Reply with exactly OK.')
     return {'ok': True, **backend.last_usage}
@@ -977,13 +830,6 @@ def _listing_profile(provider, profile):
         raise ConfigError('ambiguous_profile')
     selected = _profile(profile, for_models=True)
     return (selected['provider'], selected)
-
-def _zcode_unavailable_choices(plan):
-    if plan not in ZCODE_PLANS:
-        plan = 'coding'
-    reason = zcode_route_report()[plan].get('reason') or 'login_route_unavailable'
-    label = 'Start Plan 没有可调用的本机 CLI 路由（未实现官方 Start 调用，也不自建私有 OAuth 适配）' if plan == 'start' else 'ZCode 本机登录直连已停用：插件不复制本机 ZCode 凭据，安装版 CLI 也没有经验证的无头按模型调用入口'
-    return {'provider': ZCODE_PROVIDER, 'plan': plan, 'models': [], 'source': 'bundled_catalog', 'endpoint_kind': ZCODE_PROVIDER, 'fetched_at': None, 'notice': f'{label}（{reason}）。不会改走其它订阅或计费服务商；请改选 API Key 服务商（GLM / DeepSeek / 同济）。已保存的 ZCode 配置仍可读取显示，便于迁移。'}
 
 def _model_details(entry):
     result = {}
@@ -1047,11 +893,7 @@ def check_tongji_model_ids(config, roles):
         raise ConfigError(f'当前同济 Key 的模型列表中找不到所选{label}模型，请重新获取列表并选择。')
 
 def model_choices(provider=None, *, profile=None, key_store=None, path=None, transport=None, slot_root=None, sleep=time.sleep, catalog=None, refresh=True):
-    if isinstance(profile, Mapping) and profile.get('provider') == ZCODE_PROVIDER:
-        return _zcode_unavailable_choices(profile.get('plan', 'coding'))
     provider, profile = _listing_profile(provider, profile)
-    if provider == ZCODE_PROVIDER:
-        return _zcode_unavailable_choices((profile or {}).get('plan', 'coding'))
     kind = _catalog_endpoint_kind(provider, profile)
     if not _profile_urls(provider, profile)[1]:
         if provider == 'glm' and kind in ('standard', 'coding_plan'):

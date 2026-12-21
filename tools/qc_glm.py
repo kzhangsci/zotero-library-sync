@@ -1,4 +1,4 @@
-# Library Sync standalone export; LicensePending. See release/BUILD.md.
+# Library Sync standalone export; Original source MIT; bundled distribution AGPL. See release/DISTRIBUTION_LICENSE.md.
 from __future__ import annotations
 import difflib
 import os
@@ -271,7 +271,11 @@ def qc_body(body: str, be, pdf_text: str='', chunk_cache=None) -> tuple[str, lis
     def run(groups: list[list[str]]) -> list[tuple[list[str], dict[int, str], list[str]]]:
 
         def ask(group):
-            return qc_chunk(group, be, chunk_cache) if chunk_cache is not None else qc_chunk(group, be)
+            try:
+                return qc_chunk(group, be, chunk_cache) if chunk_cache is not None else qc_chunk(group, be)
+            except Exception as exc:
+                exc.request_anchor = group[0]
+                raise
         if QC_PARALLEL <= 1 or len(groups) < 2:
             return [(g, *ask(g)) for g in groups]
         with ThreadPoolExecutor(max_workers=min(QC_PARALLEL, len(groups))) as pool:

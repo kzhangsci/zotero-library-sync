@@ -133,7 +133,7 @@ class CatalogTests(OfflineCase):
         self.assertEqual(cached["details"]["glm-5.3"]["highest_effort"], "max")
         coding = instance.get("coding_plan")
         self.assertEqual(coding["source"], "bundled_catalog")
-        self.assertEqual(coding["models"], ["glm-5.3", "glm-5.3-flash"])
+        self.assertEqual(coding["models"], ["glm-5.4", "glm-5.3", "glm-5.3-flash"])
         self.assertIsNone(coding["fetched_at"])
         self.assertIn("非实时", coding["notice"])
         self.assertNotIn("secret", repr(cached) + repr(coding))
