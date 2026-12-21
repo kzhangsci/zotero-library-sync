@@ -1,4 +1,4 @@
-# Library Sync standalone export; LicensePending. See release/BUILD.md.
+# Library Sync standalone export; Original source MIT; bundled distribution AGPL. See release/DISTRIBUTION_LICENSE.md.
 from __future__ import annotations
 import copy
 import datetime as dt
@@ -13,8 +13,8 @@ from library_issues import CATEGORIES, classify_log, classify_qa, classify_reaso
 KEY_RX = re.compile('[A-Z0-9]{8}\\Z')
 LOG_LINES = 60
 LOG_CHARS = 8000
-PUBLISH_SCOPE = {'repair_zh': ('ZH',), 'retranslate_zh': ('ZH',), 'retry_qc': ('EN', 'MD'), 'reparse_source': ('*',), 'migrate_metadata': ('ZH',)}
-WORKER_ACTIONS = {'repair_zh': ('zh',), 'retranslate_zh': ('zh',), 'retry_qc': ('qc',), 'reparse_source': ('folders', 'md', 'qc')}
+PUBLISH_SCOPE = {'repair_zh': ('ZH',), 'retranslate_zh': ('ZH',), 'publish_review': ('ZH',), 'recover_paper': ('EN', 'MD', 'ZH'), 'retry_qc': ('EN', 'MD'), 'reparse_source': ('*',), 'migrate_metadata': ('ZH',)}
+WORKER_ACTIONS = {'repair_zh': ('zh',), 'retranslate_zh': ('zh',), 'recover_paper': ('qc', 'zh'), 'retry_qc': ('qc',), 'reparse_source': ('folders', 'md', 'qc')}
 ACTION_RX = re.compile('[a-z_]{1,32}\\Z')
 
 def _read(path):
@@ -38,12 +38,31 @@ def _find_paper(runs, run_id, key):
         raise ValueError('invalid item key')
     seen = set()
     current = run_id
+    failed_attempt = None
     while current and current not in seen:
         seen.add(current)
         state = _read_json(Path(runs) / current / 'state.json')
         if state is not None:
-            for paper in state.get('papers', []):
+            evidence = list(state.get('papers', []))
+            evidence.extend((row for row in state.get('deferred', []) if row.get('intake_run_id') == current))
+            for row in state.get('needs_action', []):
+                if row.get('key') != key:
+                    continue
+                if isinstance(row.get('paper'), dict):
+                    evidence.append(row['paper'])
+                elif failed_attempt is None and any((str(r).startswith(('恢复产物验收未通过', '恢复 worker 退出码')) for r in row.get('reasons', []))):
+                    failed_attempt = (state, row, current)
+            for paper in evidence:
                 if isinstance(paper, dict) and paper.get('key') == key:
+                    if failed_attempt:
+                        state, row, current = failed_attempt
+                        reasons = row['reasons']
+                        codes = []
+                        for reason in reasons:
+                            match = re.match('恢复产物验收未通过：([a-z_,0-9]+)', reason)
+                            if match:
+                                codes.extend(match[1].split(','))
+                        paper = {**paper, 'exit_code': None, 'progress_phase': 'failed', 'qc_log': [], 'log': str(Path(runs) / current / (key + '.log')), 'qa': {'ok': False, 'errors': [{'code': c, 'message': '来自恢复任务的验收记录'} for c in codes]}}
                     return (state, _effective_paper(runs, current, paper), current)
             current = state.get('worker_resume_of') or state.get('recovered_from') or state.get('resume_of')
         else:
@@ -119,10 +138,12 @@ def _worker_remedies(paper, categories, artifacts):
     names = {row['category'] for row in categories}
     files = artifacts.get('files', [])
     has_full = _fulltext_present(files)
+    missing_zh = 'EN' in files and 'ZH' not in files and _translation_required(paper)
     remedies = []
+    remedies.append({'id': 'recover_paper', 'kind': 'worker', 'roles': ('qc', 'zh'), 'label': '补齐本篇失败步骤（质检 → 缺失中文 → 完整验收；不重新解析 PDF）', 'available': bool(has_full and (not (paper.get('qa') or {}).get('ok')) and (not artifacts.get('qc_marked') or ('EN' in files and 'ZH' not in files))), 'reason': '已有成果完整或没有可恢复的原文'})
     remedies.append({'id': 'repair_zh', 'kind': 'worker', 'roles': ('qc', 'zh'), 'label': '定向修复译文（本地确定性修订优先，必要时仅重译问题单元；隔离候选、验收通过才写入）', 'available': bool(has_full and 'ZH' in files and ('translation' in names)), 'reason': '' if has_full and 'ZH' in files else '需要已有原文与译文'})
-    remedies.append({'id': 'retranslate_zh', 'kind': 'worker', 'roles': ('zh',), 'label': '仅重新翻译中文（从核验过的当前 EN 生成全新 ZH 候选；先完整验收，再备份+原子替换；不重解析 PDF，不动 Note 与你的其它修改）', 'available': bool(has_full and 'EN' in files and _translation_required(paper)), 'reason': '' if has_full and 'EN' in files else '需要英文全文（MD 中文原文无需重译）'})
-    remedies.append({'id': 'retry_qc', 'kind': 'worker', 'roles': ('qc',), 'label': '重跑英文质检（QC）步骤（隔离候选；验收通过才写回原文标记）', 'available': bool(has_full and ('english_qc' in names or 'legacy_format' in names)), 'reason': '' if has_full else '缺少原文全文，先在 Zotero 补齐正本'})
+    remedies.append({'id': 'retranslate_zh', 'kind': 'worker', 'roles': ('zh',), 'label': '仅重新翻译中文（从核验过的当前 EN 生成全新 ZH 候选；先完整验收，再备份+原子替换；不重解析 PDF，不动 Note 与你的其它修改）', 'available': bool(has_full and 'EN' in files and artifacts.get('qc_marked') and _translation_required(paper)), 'reason': '' if has_full and 'EN' in files else '需要英文全文（MD 中文原文无需重译）'})
+    remedies.append({'id': 'retry_qc', 'kind': 'worker', 'roles': ('qc',), 'label': '重跑英文质检（QC）步骤（隔离候选；验收通过才写回原文标记）', 'available': bool(has_full and (not missing_zh) and ('english_qc' in names or 'legacy_format' in names)), 'reason': '本篇还缺中文，请选择“补齐本篇失败步骤”' if missing_zh else '' if has_full else '缺少原文全文，先在 Zotero 补齐正本'})
     remedies.append({'id': 'reparse_source', 'kind': 'worker', 'roles': ('qc', 'zh'), 'explicit_only': True, 'label': '显式重新解析 PDF（MinerU 全新解析，费用高；仅在明确选择后执行）', 'available': bool(paper.get('primary_key') and has_full), 'reason': '' if paper.get('primary_key') else '缺少正本附件记录'})
     return remedies
 
@@ -132,7 +153,7 @@ def _local_remedies(paper, categories, artifacts):
     has_full = _fulltext_present(files)
     translation_satisfied = 'MD' in files or 'ZH' in files or (not _translation_required(paper))
     complete = bool(has_full and 'Note' in files and translation_satisfied)
-    return [{'id': 'adopt_existing', 'kind': 'local', 'label': '采纳现有产物（仅核验身份与完整质检后记账；不调用模型）', 'available': bool(('valid_existing' in names or not names) and complete), 'reason': '' if complete else '产物不齐（原文/笔记/按需译文），不能按完成采纳'}, {'id': 'migrate_metadata', 'kind': 'local', 'label': '旧版元数据/格式迁移（确定性修复派生文件元数据；预览差异后写入）', 'available': bool('legacy_format' in names), 'reason': '' if 'legacy_format' in names else '未检测到可确定性迁移的元数据/格式问题'}]
+    return [{'id': 'manual_maintain', 'kind': 'local', 'label': '保留当前版本，转为人工维护（保留正文、批注和截图；停止自动修复，可撤销）', 'available': complete, 'reason': '需要原文、Note 和按需中译；来源身份仍须核实'}, {'id': 'finalize_paper', 'kind': 'local', 'label': '只完成本篇登记与索引（不重做内容，不提交你的笔记修改）', 'available': complete, 'reason': '需要完整产物；未验收内容需先处理或明确转为人工维护'}, {'id': 'adopt_existing', 'kind': 'local', 'label': '采纳现有产物（仅核验身份与完整质检后记账；不调用模型）', 'available': bool(('valid_existing' in names or not names) and complete), 'reason': '' if complete else '产物不齐（原文/笔记/按需译文），不能按完成采纳'}, {'id': 'migrate_metadata', 'kind': 'local', 'label': '旧版元数据/格式迁移（确定性修复派生文件元数据；预览差异后写入）', 'available': bool('legacy_format' in names), 'reason': '' if 'legacy_format' in names else '未检测到可确定性迁移的元数据/格式问题'}]
 
 def _instruction_remedies(categories, blocked_reasons):
     names = {row['category'] for row in categories}
@@ -173,7 +194,25 @@ def diagnose(runs, run_id, key):
     folder = _paper_folder(paper.get('citekey', ''))
     latest_path = Path(runs) / found_run / f'remedy_latest_{key}.json'
     latest = _read(latest_path) if latest_path.is_file() else {}
-    return {'run_id': found_run, 'key': key, 'citekey': _clean(paper.get('citekey', ''), 120), 'title': _clean(paper.get('title', ''), 300), 'phase': paper.get('progress_phase') or ('validated' if qa and qa.get('ok') else 'unknown'), 'accepted': bool(qa and qa.get('ok') is True and (paper.get('exit_code') == 0)), 'exit_code': paper.get('exit_code'), 'classification': merged[:6], 'qa': {'ok': qa.get('ok'), 'errors': [{'code': _clean(e.get('code'), 60), 'message': _clean(e.get('message'), 300), **({'file': _clean(e.get('file'), 120)} if e.get('file') else {}), **({'unit': e.get('unit')} if e.get('unit') is not None else {})} for e in qa.get('errors', [])[:24]]} if qa else None, 'historical_failure': {'run_id': found_run, 'report': _clean(state.get('report'), 500)}, 'artifacts': artifacts, 'log_tail': _log_tail({'log': latest['result']['log']}) if latest.get('result', {}).get('log') else _log_tail(paper), 'latest_attempt': latest or {'run_id': found_run, 'exit_code': paper.get('exit_code'), 'progress_phase': paper.get('progress_phase'), 'finished': state.get('finished')}, 'paths': {'report': _clean(state.get('report'), 500), 'paper_folder': str(folder) if folder else '', 'paper_folder_relative': f"papers/{paper['citekey']}" if folder else '', 'zotero_uri': f'zotero://select/library/items/{key}'}, 'ledger': {'status': ledger_row.get('status'), 'reasons': [_clean(x, 200) for x in ledger_row.get('reasons', [])][:6], 'updated': ledger_row.get('updated'), 'dispositions': len(ledger_row.get('dispositions', []))} if isinstance(ledger_row, dict) else None, 'remedies': _worker_remedies(paper, merged, artifacts) + _local_remedies(paper, merged, artifacts) + _instruction_remedies(merged, blocked) + _ledger_remedies(ledger_row)}
+    manual = bool(ledger_row and ledger_row.get('status') == 'manual')
+    accepted = bool(qa and qa.get('ok') is True and (paper.get('exit_code') == 0))
+    changed = bool(accepted and folder and any((_user_edit_conflict(paper, folder, suffix) for suffix in ('EN', 'MD', 'ZH') if (folder / f"{paper['citekey']}_{suffix}.md").is_file())))
+    content_status = '人工维护（保留当前版本，非自动验收）' if manual else '文件已修改，保留当前版本' if changed else '结构验收通过' if accepted else '需要处理'
+    sync_status = (ledger_row or {}).get('evidence', {}).get('sync_status')
+    if sync_status == 'indexed':
+        registration = '索引已完成（未提交 Git）'
+    elif paper.get('index') or (ledger_row or {}).get('status') == 'complete':
+        registration = '索引已完成'
+    elif manual or accepted:
+        registration = '待登记/索引收尾'
+    else:
+        registration = '尚未通过内容验收'
+    remedies = _worker_remedies(paper, merged, artifacts) + _local_remedies(paper, merged, artifacts) + _instruction_remedies(merged, blocked) + _ledger_remedies(ledger_row)
+    if manual:
+        for item in remedies:
+            if item['id'] not in ('undo', 'finalize_paper'):
+                item.update(available=False, reason='人工维护保护中；先撤销后才能自动处理')
+    return {'run_id': found_run, 'key': key, 'citekey': _clean(paper.get('citekey', ''), 120), 'title': _clean(paper.get('title', ''), 300), 'phase': paper.get('progress_phase') or ('validated' if qa and qa.get('ok') else 'unknown'), 'accepted': accepted and (not manual) and (not changed), 'content_status': content_status, 'sync_status': registration, 'exit_code': paper.get('exit_code'), 'classification': [] if manual or (accepted and (not changed)) else merged[:6], 'qa': {'ok': qa.get('ok'), 'errors': [{'code': _clean(e.get('code'), 60), 'message': _clean(e.get('message'), 300), **({'file': _clean(e.get('file'), 120)} if e.get('file') else {}), **({'unit': e.get('unit')} if e.get('unit') is not None else {})} for e in qa.get('errors', [])[:24]]} if qa and (not manual) else None, 'historical_failure': {'run_id': found_run, 'report': _clean(state.get('report'), 500)}, 'artifacts': artifacts, 'log_tail': _log_tail({'log': latest['result']['log']}) if latest.get('result', {}).get('log') else _log_tail(paper), 'latest_attempt': latest or {'run_id': found_run, 'exit_code': paper.get('exit_code'), 'progress_phase': paper.get('progress_phase'), 'finished': state.get('finished')}, 'paths': {'report': _clean(state.get('report'), 500), 'paper_folder': str(folder) if folder else '', 'paper_folder_relative': f"papers/{paper['citekey']}" if folder else '', 'zotero_uri': f'zotero://select/library/items/{key}'}, 'ledger': {'status': '内容通过，待索引收尾' if accepted and (not changed) and (not manual) and (ledger_row.get('status') != 'complete') else ledger_row.get('status'), 'historical_status': ledger_row.get('status'), 'reasons': [_clean(x, 200) for x in ledger_row.get('reasons', [])][:6], 'updated': ledger_row.get('updated'), 'dispositions': len(ledger_row.get('dispositions', []))} if isinstance(ledger_row, dict) else None, 'remedies': remedies}
 
 def _ledger_row(runs, key):
     return (load_issues(runs).get('items', {}) or {}).get(key)
@@ -214,6 +253,8 @@ def _user_edit_conflict(paper, folder, suffix):
     if not path.is_file():
         return None
     known = _known_hashes(paper)
+    if path.name not in known:
+        return f'{path.name} 没有可验证的历史内容指纹（可能包含你的修改，默认保留）；如确认替换，需要显式同意备份后替换'
     if path.name in known and known[path.name] != s.sha256(path):
         return f'{path.name} 的当前字节与任务记录不同（疑似你的修改，默认保留）；如确认用流水线候选替换，请勾选“覆盖我的修改”（原字节会先备份）'
     return None
@@ -238,6 +279,23 @@ def _model_config_for(steps):
     summary = '; '.join((f"{role}={config[role]['provider']}/{config[role]['model']}(effort={config[role]['reasoning_effort']})" for role in roles))
     return (config, summary)
 
+def _worker_steps(action, paper, folder):
+    if action == 'reparse_source':
+        return WORKER_ACTIONS[action] + (('zh',) if _translation_required(paper) else ())
+    if action != 'recover_paper':
+        return WORKER_ACTIONS[action]
+    steps = []
+    full = next((folder / f"{paper['citekey']}_{suffix}.md" for suffix in ('EN', 'MD') if (folder / f"{paper['citekey']}_{suffix}.md").is_file()), None)
+    if full is None:
+        raise RuntimeError('缺少已有全文；本操作不会重新解析 PDF')
+    if s._fulltext_lacks_qc(full):
+        steps.append('qc')
+    if full.name.endswith('_EN.md') and _translation_required(paper) and (not (folder / f"{paper['citekey']}_ZH.md").is_file()):
+        steps.append('zh')
+    if not steps:
+        raise RuntimeError('没有待补齐步骤；请复查或采纳现有产物')
+    return tuple(steps)
+
 def _stage_folder(runs, paper, folder, action):
     from library_control import new_attempt
     attempt = new_attempt()
@@ -248,13 +306,13 @@ def _stage_folder(runs, paper, folder, action):
     if action == 'retranslate_zh':
         (staged / f"{paper['citekey']}_ZH.md").unlink(missing_ok=True)
     if action == 'reparse_source':
-        for suffix in ('EN', 'MD'):
+        for suffix in ('EN', 'MD', 'ZH'):
             (staged / f"{paper['citekey']}_{suffix}.md").unlink(missing_ok=True)
         shutil.rmtree(staged / 'assets', ignore_errors=True)
     return (attempt, staged_library, staged)
 
 def _dispatch_staged(client, runs, paper, folder, action, family_items):
-    steps = WORKER_ACTIONS[action]
+    steps = _worker_steps(action, paper, folder)
     attempt, staged_library, staged = _stage_folder(runs, paper, folder, action)
     run = Path(runs) / attempt
     run.mkdir(parents=True, exist_ok=False)
@@ -266,9 +324,13 @@ def _dispatch_staged(client, runs, paper, folder, action, family_items):
     logfile = run / (paper['key'] + '.log')
     env = os.environ.copy()
     env.update(PYTHONUTF8='1', QC_PARALLEL='1', ZH_PARALLEL='1', GLM_MAX_CONCURRENCY='2')
+    if action == 'recover_paper':
+        env.setdefault('QC_CHUNK_CHARS', '4000')
     args = ['--only', paper['citekey'], '--snapshot', str(run / 'snapshot.json'), '--steps', ','.join(steps), '--apply', '--api-config', str(run / 'model_config.json'), '--worker-id', 'remedy_' + paper['key']]
     if action == 'reparse_source':
         args += ['--fresh-source', '--retry-failed']
+    elif action == 'recover_paper':
+        args += ['--retry-failed']
     code = s.run_sync(args, logfile, env, library_root=staged_library)
     return (code, logfile, run, staged)
 
@@ -276,7 +338,7 @@ def _qa_staged(staged, paper):
     from library_qa import validate_paper
     return validate_paper(staged, paper['citekey'], paper['primary_pdf'], require_qc=True, require_translation=_translation_required(paper))
 
-def _publish(staged, folder, citekey, action):
+def _publish(staged, folder, citekey, action, expected_originals=None):
     scope = PUBLISH_SCOPE[action]
     if scope == ('*',):
         allowed = {f'{citekey}_{suffix}.md' for suffix in ('EN', 'MD', 'ZH')}
@@ -286,6 +348,8 @@ def _publish(staged, folder, citekey, action):
     changes = []
     for staged_file in targets:
         live = folder / staged_file.relative_to(staged)
+        if expected_originals is not None and (not live.is_file() or s.sha256(live) != expected_originals[str(live)]):
+            raise RuntimeError('正式文件已变化，请重新预览')
         if live.is_file() and s.sha256(live) == s.sha256(staged_file):
             continue
         changes.append((staged_file, live))
@@ -295,7 +359,7 @@ def _publish(staged, folder, citekey, action):
     backup_root.mkdir(parents=True, exist_ok=True)
     backup = Path(tempfile.mkdtemp(prefix='publish_', dir=backup_root))
     pairs = []
-    originals = {str(live): s.sha256(live) if live.is_file() else None for _, live in changes}
+    originals = expected_originals or {str(live): s.sha256(live) if live.is_file() else None for _, live in changes}
     for _, live in changes:
         if live.is_file():
             saved = backup / live.relative_to(folder)
@@ -392,12 +456,14 @@ def _worker_remedy(client, runs, run_id, key, action, params, *, confirm):
     state, paper, found_run = _find_paper(runs, run_id, key)
     if not paper.get('primary_key') or not paper.get('primary_pdf'):
         raise RuntimeError('该条目在本任务中没有正本附件记录；请先重新预演或使用复查/暂缓')
-    steps = WORKER_ACTIONS[action]
     folder = _paper_folder(paper['citekey'])
     if folder is None or not folder.is_dir():
         raise RuntimeError('citekey 无效或论文目录不存在')
-    guard_suffixes = ['EN', 'MD'] if action != 'reparse_source' else []
-    if action in ('repair_zh', 'retranslate_zh'):
+    steps = _worker_steps(action, paper, folder)
+    if (paper.get('qa') or {}).get('ok') is True and action == 'recover_paper':
+        raise RuntimeError('本篇已验收；不重复执行模型步骤')
+    guard_suffixes = ['EN', 'MD']
+    if action in ('repair_zh', 'retranslate_zh', 'reparse_source'):
         guard_suffixes.append('ZH')
     conflicts = [message for message in (_user_edit_conflict(paper, folder, suffix) for suffix in guard_suffixes) if message]
     before = {'primary': s.sha256(Path(paper['primary_pdf'])), 'files': _folder_hashes(folder, paper['citekey'])}
@@ -426,7 +492,11 @@ def _worker_remedy(client, runs, run_id, key, action, params, *, confirm):
         outcome.update(ok=False, published=[], message='隔离候选未通过完整验收（' + ','.join(codes) + '）；未发布任何字节，真实产物保持原样。请查看诊断与日志。')
         return outcome
     _assert_live_unchanged(paper, folder, before)
-    published = _publish(staged, folder, paper['citekey'], action)
+    return _publish_verified(runs, found_run, state, paper, folder, staged, action, outcome)
+
+def _publish_verified(runs, found_run, state, paper, folder, staged, action, outcome, expected_originals=None):
+    key = paper['key']
+    published = _publish(staged, folder, paper['citekey'], action, expected_originals)
     working = dict(paper)
     working.pop('qa', None)
     try:
@@ -441,9 +511,9 @@ def _worker_remedy(client, runs, run_id, key, action, params, *, confirm):
         _record_ledger(runs, key, action=f'remedy:{action}:publish_rollback', status='needs_repair', reasons=['发布后复验未通过' + ('：' + ','.join(codes) if codes else '') + ('；已回滚为原字节' if rolled else '；回滚失败，请从备份恢复：' + str(published.get('backup')))], run_report=state.get('report'), run_id=found_run)
         outcome.update(ok=False, published=[], message='发布后复验未通过；' + ('已回滚为原字节。' if rolled else '回滚失败，原字节备份于 ' + str(published.get('backup'))))
         return outcome
-    _record_ledger(runs, key, action=f'remedy:{action}', status='complete', reasons=[f'处置动作 {action} 候选通过完整验收并发布'], release_hold=True, evidence=_fingerprints(working), run_report=state.get('report'), run_id=found_run)
-    _mark_discovery_complete(runs, key, paper['citekey'], found_run)
-    outcome.update(ok=True, published=published['published'], backup=published['backup'], message='处置完成：隔离候选通过完整验收后发布；原字节备份于 ' + str(published['backup']))
+    _record_ledger(runs, key, action=f'remedy:{action}', status='incomplete', reasons=[f'处置动作 {action} 候选通过完整验收并发布'], release_hold=True, evidence={**_fingerprints(working), 'sync_status': 'pending'}, run_report=state.get('report'), run_id=found_run)
+    message = '候选已通过完整验收并发布，原文件备份于 ' + str(published['backup']) if published['published'] else '当前文件与候选一致，已通过完整验收'
+    outcome.update(ok=True, published=published['published'], backup=published['backup'], message=message + '。接下来可完成单篇登记与索引。')
     return outcome
 
 def _adopt_remedy(client, runs, run_id, key, *, confirm):
@@ -453,6 +523,7 @@ def _adopt_remedy(client, runs, run_id, key, *, confirm):
     from library_qa import validate_paper
     folder = _paper_folder(paper['citekey'])
     qa = validate_paper(folder, paper['citekey'], paper['primary_pdf'], require_qc=True, require_translation=_translation_required(working))
+    working['qa'] = qa
     result = {'action': 'adopt_existing', 'key': key, 'citekey': paper['citekey'], 'qa_ok': qa.get('ok') is True, 'errors': [{'code': _clean(e.get('code'), 60), 'message': _clean(e.get('message'), 300)} for e in qa.get('errors', [])[:16]], 'model_calls': 0}
     if not confirm:
         result['preview'] = True
@@ -460,10 +531,9 @@ def _adopt_remedy(client, runs, run_id, key, *, confirm):
         return result
     if qa.get('ok') is not True:
         raise RuntimeError('现有产物未通过完整验收；不能按完成采纳。请先处理上方列出的问题。')
-    _record_ledger(runs, key, action='adopt_existing', status='complete', reasons=['现有产物通过身份核验与完整验收，按完成采纳（未调用模型）'], release_hold=True, evidence=_fingerprints(working), run_report=state.get('report'), run_id=found_run)
-    _mark_discovery_complete(runs, key, paper['citekey'], found_run)
+    _record_ledger(runs, key, action='adopt_existing', status='incomplete', reasons=['现有产物通过身份核验与完整验收，按完成采纳（未调用模型）'], release_hold=True, evidence={**_fingerprints(working), 'sync_status': 'pending'}, run_report=state.get('report'), run_id=found_run)
     result['ok'] = True
-    result['message'] = '已采纳：完成账本已更新（无模型调用）。'
+    result['message'] = '现有内容验收通过；请点击只完成本篇登记与索引（无模型调用）。'
     return result
 
 def _front_matter_fields(text):
@@ -553,8 +623,7 @@ def _migrate_remedy(client, runs, run_id, key, *, confirm):
         except Exception as error:
             rolled = _rollback(published)
             raise RuntimeError('迁移后复验失败；' + ('已回滚为原字节' if rolled else '回滚未完成，请从备份恢复：' + str(backup))) from error
-    _record_ledger(runs, key, action='migrate_metadata', status='complete', reasons=['旧版元数据已确定性迁移并通过完整验收'], release_hold=True, evidence=_fingerprints(working), run_report=state.get('report'), run_id=found_run)
-    _mark_discovery_complete(runs, key, paper['citekey'], found_run)
+    _record_ledger(runs, key, action='migrate_metadata', status='incomplete', reasons=['旧版元数据已确定性迁移并通过完整验收'], release_hold=True, evidence=_fingerprints(working), run_report=state.get('report'), run_id=found_run)
     return {**result, 'ok': True, 'backup': str(backup), 'message': '迁移完成：候选通过完整验收后写入，原字节备份于 ' + str(backup)}
 
 def _recheck_remedy(client, runs, run_id, key, *, confirm):
@@ -588,9 +657,98 @@ def _recheck_remedy(client, runs, run_id, key, *, confirm):
         _record_ledger(runs, key, action='recheck', status=status, reasons=reasons, release_hold=release, run_id=run_id)
     return {'action': 'recheck', 'key': key, 'preview': not confirm, 'blocked': blocked[:8], 'classification': categories, 'qa_ok': qa_ok, 'qa_errors': qa_summary, 'ok': not blocked and qa_ok is not False, 'message': message if confirm else '复查结果（只读；未改动）：' + ('通过' if not blocked and qa_ok is not False else '未通过')}
 
+def _reading_identity(client, paper):
+    family = _identity_check(client, paper)
+    folder = _paper_folder(paper['citekey'])
+    if folder is None or not folder.is_dir():
+        raise RuntimeError('缺少文献目录')
+    frozen = s.paper_fingerprint(paper)
+    fulls = [x for x in ('EN', 'MD') if (folder / f"{paper['citekey']}_{x}.md").is_file()]
+    if len(fulls) != 1:
+        raise RuntimeError('需要唯一的 EN 或 MD 原文')
+    kinds = fulls + ['Note']
+    if fulls == ['EN'] and _translation_required(paper):
+        kinds.append('ZH')
+    for kind in kinds:
+        path = folder / f"{paper['citekey']}_{kind}.md"
+        if not path.is_file():
+            raise RuntimeError('缺少文件：' + path.name)
+        fm, body = _front_matter_fields(path.read_text(encoding='utf-8-sig'))
+        if not body.strip() or fm.get('citekey') != paper['citekey'] or fm.get('zotero_key') != paper['key']:
+            raise RuntimeError('文件身份不一致或正文为空：' + path.name)
+        if kind in fulls and fm.get('source_pdf') != Path(paper['primary_pdf']).name:
+            raise RuntimeError('原文 source_pdf 与正本不一致；须先核实来源')
+    if s.paper_fingerprint(paper) != frozen:
+        raise RuntimeError('文件发生变化；请重新预览')
+    return (family, frozen)
+
+def _reading_remedy(client, runs, run_id, key, action, params, *, confirm):
+    state, paper, found_run = _find_paper(runs, run_id, key)
+    family, frozen = _reading_identity(client, paper)
+    if confirm and action == 'finalize_paper' and ('review_zh' in params):
+        folder = _paper_folder(paper['citekey'])
+        if any((s.sha256(folder / (paper['citekey'] + '_' + suffix + '.md')) != params.get('review_' + suffix.lower()) for suffix in ('EN', 'ZH'))):
+            raise RuntimeError('对话后正式文件发生变化，请基于正式文件重新核验后登记')
+    manual = (_ledger_row(runs, key) or {}).get('status') == 'manual'
+    notes = ['保留全部原文、译文、Note、截图；不修改任何文献文件，不调用模型。', '仅核实文件身份与完整性；人工维护不代表自动 QA 通过。', '检测新增不再选择本篇；自动修复被禁用，之后可从历史任务撤销。'] if action == 'manual_maintain' else ['只刷新索引并登记本篇；失败的其他文献不阻碍本篇，不重做正文或翻译。', '自动模式核验当前结构；人工维护模式只核验身份和文件完整性。', '不会提交 Git，也不会提交你已有的笔记修改。索引步骤失败时不会登记为完成。']
+    result = {'action': action, 'key': key, 'citekey': paper['citekey'], 'model_calls': 0, 'notes': notes, 'preview': not confirm}
+    if not confirm:
+        return result
+    if action == 'manual_maintain':
+        if params.get('accept_manual') is not True:
+            raise RuntimeError('请明确确认保留当前版本并转为人工维护')
+        if manual:
+            return {**result, 'ok': True, 'message': '本篇已处于人工维护状态。'}
+        _record_ledger(runs, key, action=action, status='manual', release_hold=True, reasons=['用户确认保留当前版本，人工维护；不是自动 QA 通过'], evidence={'manual_sha256': frozen, 'sync_status': 'pending'}, run_report=state.get('report'), run_id=found_run)
+        return {**result, 'ok': True, 'status': 'manual', 'message': '已保留当前版本并转为人工维护；可撤销，尚未刷新索引。'}
+    working = copy.deepcopy(paper)
+    if not manual:
+        working.pop('qa', None)
+        s.validate_completed_paper(working)
+        if working.get('qa', {}).get('ok') is not True:
+            raise RuntimeError('当前内容未通过结构验收；若已手工修订，请先选择保留当前版本并转为人工维护')
+    else:
+        working['qa'] = None
+        working['manual_maintained'] = True
+    if s.paper_fingerprint(paper) != frozen:
+        raise RuntimeError('核验期间文件已变化；请重新预览')
+    from library_control import new_attempt
+    from library_resume import verify_identity
+    s.assert_unstaged()
+    before_index = s.index_fingerprint()
+    dirty = s.dirty_paths(s.LIBRARY)
+    if any((path.startswith('indexes/') for path in dirty)):
+        from library_resume import verified_dirty_indexes
+        if not before_index or not verified_dirty_indexes(before_index, dirty):
+            raise RuntimeError('索引存在未提交修改；保留现有索引，请先检查后再收尾')
+    run = Path(runs) / new_attempt()
+    run.mkdir(parents=True, exist_ok=False)
+    closeout = {'id': run.name, 'papers': [working], 'status': 'running', 'warnings': [], 'source_run': found_run, 'requested': [key], 'manual_maintained': manual, 'before_index': before_index}
+
+    def checkpoint():
+        s.save_json(run / 'closeout_state.json', closeout)
+    checkpoint()
+    try:
+        s.finalize(client, closeout, run, frozen=frozen, before_index=before_index, before=frozen, owned=[], source_map={key: family[0]}, dirty=dirty, commit=False, env=None, checkpoint=checkpoint, verify_snapshot=lambda snapshot: verify_identity(snapshot, [paper]))
+        _record_ledger(runs, key, action=action, status='manual' if manual else 'complete', reasons=['人工维护；索引已刷新' if manual else '当前内容验收通过；单篇索引已刷新'], release_hold=True, evidence={'sync_status': 'indexed', 'index_run': run.name, **({} if manual else _fingerprints(working))}, run_report=state.get('report'), run_id=found_run)
+        return {**result, 'ok': True, 'status': 'manual' if manual else 'complete', 'index_run': run.name, 'message': '本篇登记与索引已完成；正文、译文、Note 未改动，未提交 Git。'}
+    except Exception as error:
+        closeout.update(status='failed', error=_clean(str(error), 1000))
+        raise
+    finally:
+        checkpoint()
+
 def _execute_remedy(client, runs, run_id, key, action, params=None, *, confirm=False):
     if not isinstance(action, str) or not ACTION_RX.fullmatch(action):
         raise RuntimeError('未知处置动作：' + str(action)[:80])
+    manual = (_ledger_row(runs, key) or {}).get('status') == 'manual'
+    if manual and action not in ('undo', 'finalize_paper', 'manual_maintain'):
+        raise RuntimeError('本篇由你人工维护；请先撤销人工维护，再选择自动检查或修复')
+    if action in ('manual_maintain', 'finalize_paper'):
+        return _reading_remedy(client, runs, run_id, key, action, params or {}, confirm=confirm)
+    if action == 'publish_review':
+        from library_paper_review import publication
+        return publication(client, runs, run_id, key, params or {}, confirm)
     if action in WORKER_ACTIONS:
         if action == 'reparse_source' and (params or {}).get('explicit_fresh_parse') is not True and confirm:
             raise RuntimeError('全新解析必须显式选择（费用高）；请先在预览中勾选确认')
@@ -638,7 +796,8 @@ def remedy(client, runs, run_id, key, action, params=None, *, confirm=False, exp
         try:
             result = _execute_remedy(client, runs, run_id, key, action, params, confirm=True)
             record.update(status='completed' if result.get('ok') else 'failed', result=result, exit_code=0 if result.get('ok') else 1)
-            if result.get('ok') and action in (*WORKER_ACTIONS, 'adopt_existing', 'migrate_metadata'):
+            baseline_path = Path(runs) / found_run / f'remedy_baseline_{key}.json'
+            if result.get('ok') and (action in (*WORKER_ACTIONS, 'adopt_existing', 'migrate_metadata', 'publish_review') or (action == 'finalize_paper' and result.get('status') != 'manual' and (not baseline_path.exists()))):
                 baseline = copy.deepcopy(paper)
                 baseline.pop('qa', None)
                 s.validate_completed_paper(baseline)
@@ -646,7 +805,7 @@ def remedy(client, runs, run_id, key, action, params=None, *, confirm=False, exp
                     raise RuntimeError('处置结果记录前完整验收未通过；请复查当前文件')
                 baseline.update(exit_code=0, progress_phase='validated', qc_log=[], blocked=[])
                 record['qa'] = baseline['qa']
-                s.save_json(Path(runs) / found_run / f'remedy_baseline_{key}.json', {'attempt': attempt, 'paper': baseline})
+                s.save_json(baseline_path, {'attempt': attempt, 'paper': baseline})
             return result
         except Exception as error:
             record.update(status='failed', exit_code=1, error=_clean(str(error), 1000))
