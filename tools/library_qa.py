@@ -1,4 +1,4 @@
-# Library Sync standalone export; LicensePending. See release/BUILD.md.
+# Library Sync standalone export; Original source MIT; bundled distribution AGPL. See release/DISTRIBUTION_LICENSE.md.
 from __future__ import annotations
 import argparse
 from collections import Counter
@@ -24,9 +24,16 @@ WIKI_IMAGE = re.compile('!\\[\\[([^\\]\\n]+)\\]\\]')
 HTML_IMAGE = re.compile('<img\\b[^>]*\\bsrc\\s*=\\s*[\\"\\x27]([^\\"\\x27]+)[\\"\\x27]', re.I)
 DISPLAY = re.compile('(?<!\\\\)\\$\\$.*?(?<!\\\\)\\$\\$|\\\\\\[.*?\\\\\\]|\\\\begin\\{(equation\\*?|align\\*?|gather\\*?|multline\\*?)\\}.*?\\\\end\\{\\1\\}', re.S)
 MARKER = re.compile('^\\s*(?:#{1,6}\\s*)?(\\[\\d+\\]|【\\d+】|\\d+[.)])(?:[ \\t]*(.*))?$')
+META_CASE_INSENSITIVE_FIELDS = ('doi', 'title')
+
+def _meta_equal(field: str, a, b) -> bool:
+    if field not in META_CASE_INSENSITIVE_FIELDS:
+        return a == b
+    norm = lambda x: re.sub('\\s+', ' ', str(x if x is not None else '').strip()).casefold()
+    return norm(a) == norm(b)
 LABEL_LINE = re.compile('\\*{0,2}\\([a-z0-9]{1,4}(?:\\s*[,，]\\s*[a-z0-9]{1,4})*\\)\\*{0,2}\\.?')
 PLACEHOLDER = re.compile("此段模型拒绝翻译|(?:无法|不能|拒绝|未能)(?:提供)?(?:此段|该段|这段|全文|该内容|此内容)?(?:的)?翻译|translation (?:failed|missing paragraphs)|missing paragraphs|(?:unable|cannot|can't|refuse) to translate|\\[translation failed\\]", re.I)
-STALL = re.compile('(?:稍后|待补充|待翻译|正在核对|正在处理|正在读取|请稍等)|will (?:provide|translate)|let me (?:check|read)|checking the', re.I)
+STALL = re.compile('(?:稍后(?:[^。！？\\n]{0,16}(?:翻译|译文|回复)|[。.!！…\\s]*$)|待补充|待翻译|正在核对|正在处理|正在读取|请稍等)|will (?:provide|translate)|let me (?:check|read)|checking the', re.I)
 SEMANTIC_LIMIT = '自动 QA 仅检查元信息、文件和结构覆盖；非空译文仍可能漏译句子、错译术语、数值、否定或因果关系。不能保证科学正确，不能替代原 QC 护栏、PDF 对照和人工语义审阅；未调用 LLM。'
 
 def _issue(issues: list, code: str, message: str, **where) -> None:
@@ -97,6 +104,16 @@ def label_image_paragraph(text: str) -> bool:
     lines = [line for line in text.splitlines() if line.strip()]
     labels = [line for line in lines if not image_only_line(line)]
     return bool(labels) and len(labels) < len(lines) and all((LABEL_LINE.fullmatch(line.strip()) for line in labels))
+_BARE_PANEL_LABEL = re.compile('(\\*{0,2})\\([a-z]\\)\\1\\.?')
+
+def bare_panel_labels(text: str) -> bool:
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return bool(lines) and all((_BARE_PANEL_LABEL.fullmatch(line) for line in lines))
+
+def _align_panel_labels(expected, actual):
+    for source, translated in zip(expected, actual):
+        if source['kind'] == 'quote' and translated['kind'] == 'orphan' and bare_panel_labels(source['text']) and (_norm(source['text']) == _norm(translated['text'])):
+            source['kind'] = translated['kind'] = 'panel_label'
 
 def _kind(text: str) -> str:
     if text.startswith('#'):
@@ -170,6 +187,14 @@ def _actual_units(body: str, title: str, errors: list, file: str) -> list[dict]:
             i += 1
     return units
 
+def reading_content(text: str, managed: list[str]) -> str:
+    keep = {_image_key(target) for target in managed}
+    text = IMAGE.sub(lambda m: m[0] if _image_key(m[1].strip('<>')) in keep else '', text)
+    text = WIKI_IMAGE.sub(lambda m: m[0] if _image_key(m[1].split('|')[0]) in keep else '', text)
+    text = re.sub('<img\\b[^>]*>', lambda m: m[0] if any((_image_key(x) in keep for x in _images(m[0]))) else '', text, flags=re.I)
+    text = re.sub('(?m)^> \\[!(?:note|tip|question)\\][^\\n]*(?:\\n>[^\\n]*)*', '', text, flags=re.I)
+    return text
+
 def _images(text: str) -> list[str]:
     return [m[1].strip('<>') for m in IMAGE.finditer(text)] + [m[1].split('|', 1)[0] for m in WIKI_IMAGE.finditer(text)] + [html.unescape(m[1]) for m in HTML_IMAGE.finditer(text)]
 
@@ -241,6 +266,7 @@ def _translation_checks(text: str, source: str, errors: list, warnings: list, fi
 
 def _alignment(body: str, zh_body: str, title: str, errors: list, warnings: list, metrics: dict, file: str) -> None:
     expected, actual = (_expected_units(body), _actual_units(zh_body, title, errors, file))
+    _align_panel_labels(expected, actual)
     en_quotes = [_norm(u['text']) for u in expected if u['kind'] == 'quote']
     zh_quotes = [_norm(u['text']) for u in actual if u['kind'] == 'quote']
     matcher = SequenceMatcher(None, en_quotes, zh_quotes, autojunk=False)
@@ -290,7 +316,7 @@ def _alignment(body: str, zh_body: str, title: str, errors: list, warnings: list
     if en_images != zh_images:
         _issue(errors, 'image_coverage', '译文展示的图片与 EN 数量/目标不同；quote 中的图片不计入。', file=file, missing=list((en_images - zh_images).elements()), extra=list((zh_images - en_images).elements()))
 
-def validate_paper(folder: Path, expected_key: str, expected_pdf: str, require_qc=True, require_translation=True) -> dict:
+def validate_paper(folder: Path, expected_key: str, expected_pdf: str, require_qc=True, require_translation=True, *, candidate_zh=None) -> dict:
     folder = Path(folder)
     errors, warnings, metrics = ([], [], {'folder': str(folder), 'citekey': expected_key, 'input_sha256': {}})
     result = {'ok': False, 'errors': errors, 'warnings': warnings, 'metrics': metrics}
@@ -329,7 +355,7 @@ def validate_paper(folder: Path, expected_key: str, expected_pdf: str, require_q
                 continue
             stat = path.stat()
             watched[path] = (stat.st_size, stat.st_mtime_ns, stat.st_ino)
-            raw = path.read_bytes()
+            raw = candidate_zh if suffix == 'ZH' and candidate_zh is not None else path.read_bytes()
             metrics['input_sha256'][path.name] = hashlib.sha256(raw).hexdigest()
             try:
                 text = raw.decode('utf-8-sig').replace('\r\n', '\n').replace('\r', '\n')
@@ -367,7 +393,7 @@ def validate_paper(folder: Path, expected_key: str, expected_pdf: str, require_q
                 _issue(errors, 'source_pdf', '全文必须明确记录指定无批注正本 source_pdf。', file=name)
             for suffix, (other, _, other_name) in documents.items():
                 for field in ('zotero_key', 'doi', 'title'):
-                    if other.get(field) != fm.get(field):
+                    if not _meta_equal(field, other.get(field), fm.get(field)):
                         _issue(errors, 'metadata_mismatch', f'{field} 与全文元信息不一致。', file=other_name)
                 if suffix != 'Note' and (not other.get('source')):
                     _issue(errors, 'metadata_source', '缺少生成来源 source。', file=other_name)
@@ -386,7 +412,20 @@ def validate_paper(folder: Path, expected_key: str, expected_pdf: str, require_q
             if 'ZH' in documents:
                 if chinese:
                     _issue(warnings, 'chinese_has_translation', '中文原文无需 ZH；已有历史 ZH 仅检查，不会覆盖或删除。')
-                _alignment(body, documents['ZH'][1], str(fm.get('title', '')), errors, warnings, metrics, documents['ZH'][2])
+                zh_body = documents['ZH'][1]
+                if fm.get('image_policy') == 'manual_figures':
+                    try:
+                        managed = json.loads(fm['managed_images'])
+                        if not isinstance(managed, list) or not all((isinstance(x, str) for x in managed)):
+                            raise ValueError('invalid image list')
+                        if Counter(map(_image_key, managed)) - Counter(map(_image_key, _images(body))):
+                            _issue(errors, 'image_coverage', '原文缺少受管理的公式、表格或保留图片。', file=name)
+                        body, zh_body = (reading_content(body, managed), reading_content(zh_body, managed))
+                        metrics['image_policy'] = 'manual_figures'
+                        _issue(warnings, 'reading_annotations', '个人截图和明确标注的 note/tip/question 批注不参与英中对齐；正文和受管理图片仍严格核验。')
+                    except (KeyError, ValueError, TypeError):
+                        _issue(errors, 'image_policy', '图片策略缺少有效的受管理图片清单。', file=name)
+                _alignment(body, zh_body, str(fm.get('title', '')), errors, warnings, metrics, documents['ZH'][2])
             elif require_translation and (not chinese):
                 _issue(errors, 'translation_missing', '外文论文缺少 ZH 翻译。')
             else:

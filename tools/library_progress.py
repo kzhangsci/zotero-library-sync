@@ -1,4 +1,4 @@
-# Library Sync standalone export; LicensePending. See release/BUILD.md.
+# Library Sync standalone export; Original source MIT; bundled distribution AGPL. See release/DISTRIBUTION_LICENSE.md.
 from __future__ import annotations
 import ctypes
 from ctypes import wintypes
@@ -37,7 +37,10 @@ def process_identity(pid):
     if type(pid) is not int or not 0 < pid <= 4294967295:
         raise ValueError('PID 必须为正的 DWORD 整数')
     if os.name != 'nt':
-        raise NotImplementedError('进程身份核验需要 Windows')
+        from library_platform import IS_MAC, mac_identity
+        if not IS_MAC:
+            raise NotImplementedError('Unsupported operating system')
+        return mac_identity(pid)
     kernel = _kernel32()
     handle = kernel.OpenProcess(4096 | 1048576, False, pid)
     if not handle:
@@ -72,14 +75,14 @@ def process_identity(pid):
         kernel.CloseHandle(handle)
 
 def _validate_owner(owner):
-    if not isinstance(owner, dict) or type(owner.get('pid')) is not int or (not 0 < owner['pid'] <= 4294967295) or (not isinstance(owner.get('created'), str)) or (not owner['created']) or (not isinstance(owner.get('exe'), str)) or (not ntpath.isabs(owner['exe'])) or any((ord(c) < 32 for c in owner['exe'])):
+    if not isinstance(owner, dict) or type(owner.get('pid')) is not int or (not 0 < owner['pid'] <= 4294967295) or (not isinstance(owner.get('created'), str)) or (not owner['created']) or (not isinstance(owner.get('exe'), str)) or (not (ntpath.isabs(owner['exe']) or os.path.isabs(owner['exe']))) or any((ord(c) < 32 for c in owner['exe'])):
         raise ProgressError('控制器身份记录损坏；需要检查')
     return owner
 
 def owner_matches(owner):
     _validate_owner(owner)
     current = process_identity(owner['pid'])
-    return bool(current and current['pid'] == owner['pid'] and (current['created'] == owner['created']) and (ntpath.normcase(ntpath.normpath(current['exe'])) == ntpath.normcase(ntpath.normpath(owner['exe']))))
+    return bool(current and current['pid'] == owner['pid'] and (current['created'] == owner['created']) and (os.path.normpath(current['exe']) == os.path.normpath(owner['exe']) if os.name != 'nt' else ntpath.normcase(ntpath.normpath(current['exe'])) == ntpath.normcase(ntpath.normpath(owner['exe']))))
 
 def _run_id(value):
     if not isinstance(value, str) or not RUN_ID.fullmatch(value):
@@ -155,6 +158,14 @@ def _elapsed(started, now):
     value = _timestamp(started)
     return max(0.0, now - value) if value is not None else None
 
+def has_mixed_closeout(state):
+    papers = state.get('papers') or []
+    passed = {p['key'] for p in papers if p.get('exit_code') == 0 and (p.get('qa') or {}).get('ok') is True}
+    failed = {p['key'] for p in papers if (p.get('qa') or {}).get('ok') is False or p.get('exit_code') not in (None, 0, 75)}
+    failed.update((r['key'] for r in state.get('needs_action', []) if r.get('key')))
+    phase = state.get('finalize_phase')
+    return bool(state.get('status') == 'blocked' and state.get('monitor_done') is True and (state.get('control_schema') == 1) and state.get('baseline') and passed and failed and (not passed & failed) and (passed | failed == set(state.get('requested', []))) and (not state.get('finalize')) and (not state.get('library_commit')) and (phase in (None, 'snapshot', 'preflight', 'index_stage') and (not state.get('index_backup')) or (phase == 'indexes_published' and state.get('published_indexes'))))
+
 def _papers(state):
     merged = []
     for field in ('planned_papers', 'papers'):
@@ -184,6 +195,8 @@ def _paper_view(paper, state, library, started, now, terminal, needs_action=None
         note = '已转入待处理：' + '；'.join((str(x) for x in pending_reasons[:4]))
     if accepted:
         phase, source = ('validated', 'qa')
+    elif (needs_action or {}).get(paper.get('key'), {}).get('intake_run_id'):
+        phase, source = ('attention', 'intake')
     elif paper.get('exit_code') == 75 or paper.get('progress_phase') == 'paused':
         phase, source, note = ('paused', 'state', '已保留完成步骤；继续时只补缺失步骤。')
     elif paper.get('blocked') or paper.get('status') in ('blocked', 'failed') or (isinstance(qa, dict) and qa.get('ok') is False) or (paper.get('exit_code') is not None and paper['exit_code'] != 0) or (paper.get('progress_phase') == 'failed'):
@@ -328,6 +341,9 @@ def snapshot(runs, run_id, library, now=None):
     papers = []
     needs_rows = state.get('needs_action')
     needs_action = {row.get('key'): row for row in needs_rows if isinstance(row, dict)} if isinstance(needs_rows, list) else {}
+    for row in state.get('deferred', []):
+        if row.get('intake_run_id'):
+            needs_action[row['key']] = {**row, 'reasons': row.get('blocked', [])}
     for paper in _papers(state):
         try:
             if paper.get('key') and (Path(runs) / run_id / f"remedy_baseline_{paper['key']}.json").is_file():
@@ -359,6 +375,11 @@ def snapshot(runs, run_id, library, now=None):
         notices.append('恢复预检失败，尚未启动文献处理；排除障碍后可手动继续，原暂停记录保留。')
     can_finalize = bool(not alive and status in ('blocked', 'attention') and papers and (accepted == len(papers)) and (state.get('finalize_phase') in (None, 'preflight', 'snapshot', 'index_stage')) and (not any((state.get(k) for k in ('library_commit', 'tools_commit', 'index_backup')))))
     if not alive and status in ('blocked', 'attention') and papers and (accepted == len(papers)) and (state.get('control_schema') == 1) and state.get('published_indexes') and (state.get('finalize', {}).get('commit_paths') is not None) and (state.get('finalize_phase') in ('indexes_published', 'library_commit_started', 'finalized')):
+        can_finalize = True
+    if not alive and has_mixed_closeout(state):
+        can_finalize = True
+        notices.append('仅重试收尾可一次登记此前通过验收的文献。逐篇核对现有文件，只刷新索引，保留其余待办。')
+    elif not alive and done and (status in ('blocked', 'attention')) and state.get('needs_action') and (state.get('finalize_phase') in ('indexes_published', 'library_commit_started', 'finalized')) and state.get('published_indexes') and isinstance(state.get('finalize', {}).get('commit_paths'), list) and state.get('papers') and all((p.get('exit_code') == 0 and (p.get('qa') or {}).get('ok') is True for p in state['papers'])):
         can_finalize = True
     can_recover_pause = bool(not alive and done and (state.get('control_schema') == 1) and (status == 'blocked') and (not state.get('finalize_phase')) and (not state.get('resume_of')) and (not state.get('worker_resume_of')) and (runs / run_id / 'pause_request.json').is_file() and (not (runs / run_id / 'pause_receipt.json').is_file()) and (not (runs / run_id / 'resume_dispatch.json').is_file()))
     if pause_requested and alive and (not terminal):
