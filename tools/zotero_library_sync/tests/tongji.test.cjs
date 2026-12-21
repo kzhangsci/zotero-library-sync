@@ -3,7 +3,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { Bridge, fixture, ui } = require("./helpers.cjs");
 
-const CAPS = ["keys-v1", "mineru-v1", "translation-policy-v1", "model-choices-v1", "credential-reveal-v1", "model-profiles-v2", "model-test-role-v1", "tongji-api-v1"];
+const CAPS = ["keys-v1", "page-reader-v1", "translation-policy-v1", "model-choices-v1", "credential-reveal-v1", "model-profiles-v2", "model-test-role-v1", "tongji-api-v1"];
 const schoolProfile = () => ({ ...Bridge.profileDefaults("tongji"), model: "DeepSeek-V4.1-Flash" });
 function schoolUI() {
   const f = fixture(); f.state.capabilities = CAPS;

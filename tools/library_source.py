@@ -1,4 +1,4 @@
-# Library Sync standalone export; LicensePending. See release/BUILD.md.
+# Library Sync standalone export; Original source MIT; bundled distribution AGPL. See release/DISTRIBUTION_LICENSE.md.
 from __future__ import annotations
 from collections.abc import Mapping
 import datetime as dt
@@ -302,6 +302,11 @@ def _run_records(runs, warnings, *, current=None, anchors=(), resolve_doi=True):
                     ident[key] = ident[key] or supplement.get(key, '')
                 if current is not None and (not (_match(ident, current) or ident['item_key'] in anchors)):
                     continue
+                from library_names import renamed_paper
+                projected = renamed_paper(runs, paper)
+                if projected is not paper:
+                    paper = projected
+                    ident['citekey'] = paper['citekey']
                 qa = paper.get('qa') if isinstance(paper.get('qa'), dict) else {}
                 metrics = qa.get('metrics') if isinstance(qa.get('metrics'), dict) else {}
                 hashes = metrics.get('input_sha256', {})

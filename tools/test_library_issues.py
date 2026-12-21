@@ -72,7 +72,7 @@ class LedgerTests(unittest.TestCase):
                  ],
                  "deferred": [{"key": "YYYY8888", "citekey": "No2026-Pdf", "blocked": ["IntakeBlocked: no PDF; a clean primary is required"]}]}
         ledger = issues.record_result(ledger, state)
-        self.assertEqual(ledger["items"]["ABCDEFG2"]["status"], "complete")
+        self.assertEqual(ledger["items"]["ABCDEFG2"]["status"], "incomplete")  # staged only, never published
         self.assertEqual(ledger["items"]["ABCDEFG2"]["evidence"]["source_sha256"] if "source_sha256" in
                          ledger["items"]["ABCDEFG2"].get("evidence", {}) else
                          ledger["items"]["ABCDEFG2"]["evidence"].get("content_sha256"), {"X_EN.md": "a" * 64})
@@ -89,11 +89,53 @@ class LedgerTests(unittest.TestCase):
         ledger = issues.record_result(ledger, other)
         self.assertEqual(ledger["items"]["ZZZZ9999"]["status"], "needs_repair")
 
+    def test_queue_hints_are_not_failures_and_attention_does_not_rewrite_evidence(self):
+        ledger=issues.empty()
+        row={"key":"QUEUE001", "blocked":["超出本批上限；保留到下次确认"]}
+        result=issues.record_result(ledger,{"status":"partial","id":"batch","deferred":[row]})
+        self.assertEqual(result["items"],{})
+        omitted = {"key": "QUEUE002", "blocked": ["本次未勾选，保留待办"]}
+        issues.record_result(ledger, {"status": "partial", "deferred": [omitted]})
+        self.assertNotIn("QUEUE002", ledger["items"])
+        ledger["items"]["FAILED01"]={"status":"needs_repair","run_id":"original","reasons":["bad content"]}
+        before=json.loads(json.dumps(ledger))
+        result=issues.record_result(ledger,{"status":"partial","id":"later","deferred":[
+            {"key":"FAILED01","issue_status":"needs_repair","blocked":["bad content","指纹未变化；检测新增不会自动重发模型"]}]})
+        self.assertEqual(result,before)
+
+    def test_zero_exit_without_index_is_incomplete_not_worker_failure(self):
+        result=issues.record_result(issues.empty(),{"status":"blocked","id":"batch","requested":["PASSED01"],
+            "papers":[{"key":"PASSED01","exit_code":0,"qa":{"ok":True}}]})
+        row=result["items"]["PASSED01"]
+        self.assertEqual(row["status"],"incomplete")
+        self.assertNotIn("worker",str(row["reasons"]))
+
     def test_interrupted_and_paused_runs_record_nothing(self):
         ledger = issues.record_result(issues.empty(), {"status": "interrupted", "requested": ["ABCDEFG2"], "papers": []})
         self.assertEqual(ledger["items"], {})
         ledger = issues.record_result(issues.empty(), {"status": "paused", "requested": ["ABCDEFG2"], "papers": []})
         self.assertEqual(ledger["items"], {})
+
+    def test_intake_failure_leaves_unstarted_and_prepared_papers_eligible(self):
+        ledger = issues.empty()
+        retained = {"status": "needs_repair", "reasons": ["previous content failure"]}
+        ledger["items"]["OLDISSUE"] = retained.copy()
+        result = issues.record_result(ledger, {
+            "id": "blocked", "status": "blocked", "phase": "intake",
+            "requested": ["PREPARED", "TIMEDOUT", "UNREACHD", "OLDISSUE"],
+            "papers": [{"key": "PREPARED", "status": "applied", "source_sha256": "a" * 64},
+                       {"key": "TIMEDOUT", "status": "failed", "error": "Local API GET timed out"}],
+        })
+        self.assertEqual(set(result["items"]), {"TIMEDOUT", "OLDISSUE"})
+        self.assertEqual(result["items"]["OLDISSUE"], retained)
+        self.assertEqual(result["items"]["TIMEDOUT"]["status"], "needs_repair")
+        self.assertIn("Local API GET timed out", result["items"]["TIMEDOUT"]["reasons"][0])
+        issues.save(self.runs, result)
+        self.assertEqual(issues.load(self.runs), result)
+        broken = {"schema": issues.ISSUES_SCHEMA, "items": {"UNREACHD": {"run_id": "blocked"}}}
+        with self.assertRaisesRegex(RuntimeError, "UNREACHD"):
+            issues.save(self.runs, broken)
+        self.assertEqual(issues.load(self.runs), result)
 
     def test_dispositions_and_undo_release_hold(self):
         ledger = issues.record_result(issues.empty(), {

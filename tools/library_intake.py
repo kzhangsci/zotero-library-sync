@@ -1,4 +1,4 @@
-# Library Sync standalone export; LicensePending. See release/BUILD.md.
+# Library Sync standalone export; Original source MIT; bundled distribution AGPL. See release/DISTRIBUTION_LICENSE.md.
 from __future__ import annotations
 import copy
 import hashlib
@@ -22,6 +22,9 @@ STORED = {'imported_file', 'imported_url'}
 SECONDARY = (('supplement', RX_SUPP), ('preprint', RX_PRE), ('manuscript', RX_MANU), ('translation', RX_TRANS))
 
 class IntakeBlocked(RuntimeError):
+    pass
+
+class MissingCreator(IntakeBlocked):
     pass
 
 def _name(value: str) -> str:
@@ -48,27 +51,27 @@ def _get(client, key: str) -> dict:
 def _children(client, parent: dict) -> list[dict]:
     bundle = client.parent_children(parent['key'])
     if not isinstance(bundle, dict):
-        raise IntakeBlocked(f"invalid parent/children snapshot: {parent['key']}")
+        raise IntakeBlocked(f'invalid parent/children snapshot: {parent['key']}')
     current = _item(bundle.get('parent'), parent['key'])
     if current['version'] != parent['version'] or current['data'] != parent['data']:
-        raise IntakeBlocked(f"parent changed while reading children: {parent['key']}")
+        raise IntakeBlocked(f'parent changed while reading children: {parent['key']}')
     version = bundle.get('library_version')
     if not isinstance(version, int) or isinstance(version, bool) or current['version'] > version:
-        raise IntakeBlocked(f"missing/inconsistent children snapshot version: {parent['key']}")
+        raise IntakeBlocked(f'missing/inconsistent children snapshot version: {parent['key']}')
     raw = bundle.get('children')
     if not isinstance(raw, list):
-        raise IntakeBlocked(f"children response is not a list: {parent['key']}")
+        raise IntakeBlocked(f'children response is not a list: {parent['key']}')
     children = [_item(x) for x in raw]
     if any((x['version'] > version for x in children)):
-        raise IntakeBlocked(f"child newer than snapshot: {parent['key']}")
+        raise IntakeBlocked(f'child newer than snapshot: {parent['key']}')
     expected = parent.get('meta', {}).get('numChildren', parent['data'].get('numChildren'))
     regular = parent['data'].get('itemType') not in {'attachment', 'annotation', 'note'}
     if regular and expected is not None and (len(children) != int(expected)):
-        raise IntakeBlocked(f"incomplete children: {parent['key']} {len(children)} != {expected}")
+        raise IntakeBlocked(f'incomplete children: {parent['key']} {len(children)} != {expected}')
     if len({x['key'] for x in children}) != len(children):
-        raise IntakeBlocked(f"duplicate child keys: {parent['key']}")
+        raise IntakeBlocked(f'duplicate child keys: {parent['key']}')
     if any((x['data'].get('parentItem') != parent['key'] for x in children)):
-        raise IntakeBlocked(f"unexpected child parent: {parent['key']}")
+        raise IntakeBlocked(f'unexpected child parent: {parent['key']}')
     return children
 
 def _pin(parent: dict) -> tuple[bool, str]:
@@ -82,6 +85,23 @@ def _pin(parent: dict) -> tuple[bool, str]:
         if part.get('pinned') is True or part.get('citationKeyPinned') is True:
             return (True, d.get('citationKey', ''))
     return (False, '')
+
+def _personal_key(parent, ck):
+    from library_names import full_name_key
+    if _pin(parent)[0]:
+        return ck
+    desired = full_name_key(parent, ck)
+    if desired != ck:
+        _name(desired)
+        if not CK_V2.fullmatch(desired) or (LIB / 'papers' / desired).exists():
+            raise IntakeBlocked(f'全名引用键无效或已有同名目录，请核实后再试 {desired}')
+        index = LIB / 'indexes' / 'status.csv'
+        if index.is_file():
+            import csv
+            with index.open(encoding='utf-8-sig', newline='') as stream:
+                if any(((r.get('citekey') or '').casefold() == desired.casefold() and r.get('zotero_key') != parent['key'] for r in csv.DictReader(stream))):
+                    raise IntakeBlocked(f'全名引用键与库内其他条目重复 {desired}')
+    return desired
 
 def _extra_acronym(extra: str, acronym: str) -> str:
     lines = extra.splitlines()
@@ -135,23 +155,36 @@ def _metadata(parent: dict) -> dict:
         if extra != d.get('extra'):
             changes['extra'] = extra
     result = {'changes': changes, 'pinned': pinned, 'pin_value': pin_value, 'acronym': acronym, 'refresh': False}
-    result['refresh'] = not pinned and (bool(changes) or not _proper_key(parent, result))
+    proper = _proper_key(parent, result)
+    if not pinned and (not proper) and (not any(((creator.get('lastName') or creator.get('name') or '').strip() for creator in d.get('creators', [])))):
+        raise MissingCreator('缺少作者，当前引用键无法按规则生成。请在 Zotero 中补充作者后重新检测。确属匿名的文献可人工核实并固定合适的引用键。')
+    result['refresh'] = not pinned and (bool(changes) or not proper)
     if result['refresh']:
         changes['citationKey'] = ''
+    elif proper and (not pinned):
+        ck = d.get('citationKey', '')
+        desired = _personal_key(parent, ck)
+        if ck != desired:
+            result['refresh'] = True
+            changes['citationKey'] = desired
     result['previous'] = {f: copy.deepcopy(d.get(f, '')) for f in changes}
     return result
 
 def _path(storage: Path, attachment: dict) -> Path:
     d = attachment['data']
     if d.get('linkMode') not in STORED:
-        raise IntakeBlocked(f"unsupported linked attachment: {attachment['key']}")
+        raise IntakeBlocked(f'unsupported linked attachment: {attachment['key']}')
     directory = storage / _name(attachment['key'])
     path = directory / _name(d.get('filename') or '')
     if not path.resolve().is_relative_to(storage.resolve()):
-        raise IntakeBlocked(f"attachment escapes storage: {attachment['key']}")
+        raise IntakeBlocked(f'attachment escapes storage: {attachment['key']}')
     if not path.is_file():
         raise IntakeBlocked(f'missing attachment file: {path}')
     return path
+
+def _file_attachment(item):
+    data = item['data']
+    return data.get('itemType') == 'attachment' and data.get('linkMode') != 'linked_url'
 
 def _infer(attachment: dict, parent: dict, n_pdfs: int, hints: dict) -> tuple[str, str]:
     key, d = (attachment['key'], attachment['data'])
@@ -225,7 +258,7 @@ def _make_plan(client, key: str, swap: bool, hints: dict | None=None, cache: dic
         plan['versions'][key] = parent['version']
         storage = zotero_data_dir() / 'storage'
         plan['storage'] = str(storage)
-        attachments = [c for c in children if c['data'].get('itemType') == 'attachment']
+        attachments = [c for c in children if _file_attachment(c)]
         n_pdfs = sum((Path(c['data'].get('filename') or '').suffix.lower() == '.pdf' for c in attachments))
         resolved_roles, unresolved = ({}, [])
         for attachment in attachments:
@@ -258,7 +291,7 @@ def _make_plan(client, key: str, swap: bool, hints: dict | None=None, cache: dic
                 previous = cache.get(ak, {})
                 scan = copy.deepcopy(previous['scan']) if previous.get('hash') == digest else scan_pdf(str(path), max_draw_pages=0)
                 if scan.get('err') or scan.get('encrypted') or (not scan.get('pages')):
-                    raise IntakeBlocked(f"unreadable/encrypted PDF: {ak}: {scan.get('err')}")
+                    raise IntakeBlocked(f'unreadable/encrypted PDF: {ak}: {scan.get('err')}')
                 if '?err' in scan.get('embed_all_types', ''):
                     raise IntakeBlocked(f'incomplete annotation scan: {ak}')
             want = path_ck + suffix if path_ck and suffix else d['filename']
@@ -271,7 +304,7 @@ def _make_plan(client, key: str, swap: bool, hints: dict | None=None, cache: dic
             wanted = path_ck + suffix if path_ck else row['filename']
             number = 2
             while wanted.casefold() in taken:
-                suffix = f"_supplement{number}{row['ext']}"
+                suffix = f'_supplement{number}{row['ext']}'
                 wanted = path_ck + suffix
                 number += 1
             taken.add(wanted.casefold())
@@ -333,7 +366,14 @@ def _make_plan(client, key: str, swap: bool, hints: dict | None=None, cache: dic
         if plan['redo_required'] and (not allow_redo):
             raise IntakeBlocked('redo_required: 正本与已处理来源不同，或旧来源不能确认；请选择文献并勾选“重新检测 / 更换全文 PDF”预演')
     except Exception as exc:
+        from zotero_local import TransportError
+        if isinstance(exc, (TransportError, TimeoutError)):
+            plan.update(read_only_recheck=True, blocker_code='read_only_transport', failed_stage='preflight')
         plan['blocked'].append(f'{type(exc).__name__}: {exc}')
+        if isinstance(exc, IntakeBlocked):
+            plan['item_blocked'] = True
+        if isinstance(exc, MissingCreator):
+            plan['blocker_code'] = 'missing_creator'
         match = re.search("missing/unmapped publicationTitle: '?(.+?)'?$", plan['blocked'][-1])
         if match:
             plan['unmapped_publication_title'] = match.group(1).strip()[:300]
@@ -374,8 +414,18 @@ def _assert_bbt_children(old: dict, new: dict) -> list[dict]:
         if b.get('filename') not in allowed_names:
             raise IntakeBlocked('children changed while waiting for BBT: unexpected filename')
         ignored = {'version', 'filename'}
-        if {k: v for k, v in a.items() if k not in ignored} != {k: v for k, v in b.items() if k not in ignored} or prior['meta'] != current['meta']:
-            raise IntakeBlocked('children changed while waiting for BBT: unrelated attachment fields')
+        primary = key == old.get('primary_key') == new.get('primary_key') and bool(old['hashes'].get(key)) and (suffix == '.pdf')
+        native_title = primary and new['citekey'] != old['citekey'] and (a.get('filename') == old['citekey'] + suffix) and (a.get('title') in (old['citekey'], 'PDF')) and (b.get('title') in ('PDF', new['citekey'])) and (b.get('title') == 'PDF' or b.get('filename') == new['citekey'] + suffix)
+        if current['version'] > prior['version']:
+            if native_title:
+                ignored.add('title')
+            if native_title or a.get('filename') != b.get('filename'):
+                ignored.add('dateModified')
+        changed = sorted((k for k in (a.keys() | b.keys()) - ignored if k not in a or k not in b or a[k] != b[k]))
+        if prior['meta'] != current['meta']:
+            changed.append('meta')
+        if changed:
+            raise IntakeBlocked('children changed while waiting for BBT: unrelated attachment fields: ' + ', '.join(changed))
         changes.append({'key': key, 'old_name': a.get('filename'), 'new_name': b.get('filename'), 'old_version': prior['version'], 'new_version': current['version']})
     return changes
 
@@ -404,7 +454,10 @@ class _Journal:
         self.lock.unlink()
 
 def _wait_key(client, key: str, metadata: dict) -> dict:
+    from zotero_local import TransportError
     deadline = time.monotonic() + min(30.0, BBT_WAIT_SECONDS)
+    transient_reads = 0
+    last_key = None
     while True:
         timeout = getattr(client, 'timeout', None)
         remaining = max(0.001, deadline - time.monotonic())
@@ -413,6 +466,17 @@ def _wait_key(client, key: str, metadata: dict) -> dict:
             client.timeout = tuple((min(float(t), remaining / 2) for t in timeout))
         try:
             parent = _get(client, key)
+        except TransportError as error:
+            if error.method != 'GET':
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or transient_reads >= 2:
+                if last_key is not None:
+                    raise IntakeBlocked(f'等待引用键刷新时本地读取失败，上次读到的键 {last_key!r} 未达到命名规则，请在 Zotero 核对作者与引用键后复查') from error
+                raise
+            transient_reads += 1
+            time.sleep(min(BBT_POLL_SECONDS, remaining))
+            continue
         finally:
             if bounded:
                 client.timeout = timeout
@@ -421,9 +485,10 @@ def _wait_key(client, key: str, metadata: dict) -> dict:
                 raise IntakeBlocked(f'metadata readback changed: {field}')
         if _proper_key(parent, metadata):
             return parent
+        last_key = parent['data'].get('citationKey', '')
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise IntakeBlocked('BBT did not produce a proper v2 citation key within 30 seconds')
+            raise IntakeBlocked(f'引用键刷新期限内仍读到 {last_key!r}，未达到命名规则，请在 Zotero 核对作者与引用键后复查')
         time.sleep(min(BBT_POLL_SECONDS, remaining))
 
 def _checked_attachment(client, key: str, parent: str, digest: str) -> tuple[dict, Path]:
@@ -454,10 +519,10 @@ def _rename(client, key: str, filename: str, parent: str, digest: str, journal, 
 def _import(client, plan: dict, source: Path, filename: str, title: str, journal) -> dict:
     parent = _get(client, plan['key'])
     children = _children(client, parent)
-    wanted_role = 'annotated' if filename == f"{plan['citekey']}_annotated.pdf" else 'primary'
+    wanted_role = 'annotated' if filename == f'{plan['citekey']}_annotated.pdf' else 'primary'
     matches = []
     for at in children:
-        if at['data'].get('itemType') != 'attachment':
+        if not _file_attachment(at):
             continue
         role, _ = _infer(at, parent, 2, plan['roles'])
         if role == wanted_role:
@@ -484,11 +549,11 @@ def _import(client, plan: dict, source: Path, filename: str, title: str, journal
         journal.write('import_reused', item=matches[0])
         return matches[0]
     digest = sha256(source)
-    token = hashlib.sha256(f"library-intake-v1:{plan['key']}:{wanted_role}:{digest}".encode()).hexdigest()
+    token = hashlib.sha256(f'library-intake-v1:{plan['key']}:{wanted_role}:{digest}'.encode()).hexdigest()
     journal.write('import_intent', parent=plan['key'], source=str(source), filename=filename, source_sha256=digest, idempotency_key=token)
     client.import_attachment(plan['key'], str(source), filename, title, token)
     children = _children(client, _get(client, plan['key']))
-    matches = [c for c in children if c['data'].get('itemType') == 'attachment' and c['data'].get('filename') == filename]
+    matches = [c for c in children if _file_attachment(c) and c['data'].get('filename') == filename]
     if len(matches) != 1:
         raise IntakeBlocked('import outcome missing/duplicated; no automatic retry')
     result = matches[0]
@@ -527,12 +592,22 @@ def apply_item(client: Client, plan: dict, *, swap: bool=False, allow_redo: bool
         return result
     try:
         fresh = _make_plan(client, plan['key'], swap, hints=plan.get('role_hints'), cache=_scan_cache(plan), allow_redo=allow_redo)
-        _assert_snapshot(plan, fresh)
+        if fresh.get('read_only_recheck') is True:
+            return {**result, 'blocked': fresh['blocked'], 'intake_recheck': True, 'read_only_recheck': True}
+        if fresh.get('blocker_code') == 'missing_creator':
+            return {**result, 'blocker_code': 'missing_creator', 'blocked': fresh['blocked']}
+        try:
+            _assert_snapshot(plan, fresh)
+        except IntakeBlocked as exc:
+            if not fresh['blocked'] or fresh.get('item_blocked'):
+                return {**result, 'blocked': [str(exc)], 'intake_recheck': True}
+            raise
         with _Journal(plan['key']) as journal:
             result['journal'] = str(journal.path)
             journal.write('begin', plan=fresh)
             metadata, before = (fresh['metadata'], fresh['parent'])
             owned, undo, metadata_attempted = (None, [], False)
+            attachment_phase = False
             try:
                 if metadata['changes']:
                     journal.write('metadata_intent', key=plan['key'], changes=metadata['changes'], previous=metadata['previous'], version=before['version'])
@@ -545,10 +620,26 @@ def apply_item(client: Client, plan: dict, *, swap: bool=False, allow_redo: bool
                     journal.write('metadata_written', item=owned)
                     ready = _wait_key(client, plan['key'], metadata)
                     owned = ready
+                    ck = ready['data']['citationKey']
+                    if metadata['changes'].get('citationKey') and ck != metadata['changes']['citationKey']:
+                        raise IntakeBlocked('全名引用键读回不一致，请复查')
+                    desired = _personal_key(ready, ck)
+                    if ck != desired:
+                        journal.write('fullname_intent', key=plan['key'], previous=ck, citekey=desired, version=ready['version'])
+                        response = client.patch_item(plan['key'], {'citationKey': desired}, ready['version'])
+                        if isinstance(response, dict) and 'data' in response:
+                            owned = _item(response, plan['key'])
+                        ready = _get(client, plan['key'])
+                        if ready['data'].get('citationKey') != desired:
+                            raise IntakeBlocked('生成期刊简称后全名引用键读回不一致，请复查')
+                        owned = ready
+                        journal.write('fullname_verified', item=ready)
                     refreshed = _make_plan(client, plan['key'], swap, fresh['roles'], _scan_cache(fresh), allow_redo=allow_redo)
                     if refreshed['blocked']:
+                        if not refreshed.get('item_blocked'):
+                            raise RuntimeError('; '.join(refreshed['blocked']))
                         raise IntakeBlocked('; '.join(refreshed['blocked']))
-                    if refreshed['metadata']['changes'] or refreshed['hashes'] != fresh['hashes']:
+                    if refreshed['metadata']['changes'] or refreshed['hashes'] != fresh['hashes'] or refreshed['citekey'] != ready['data']['citationKey']:
                         raise IntakeBlocked('source or metadata changed while waiting for BBT')
                     child_changes = _assert_bbt_children(fresh, refreshed)
                     if child_changes:
@@ -558,7 +649,8 @@ def apply_item(client: Client, plan: dict, *, swap: bool=False, allow_redo: bool
                     fresh = refreshed
                     journal.write('replanned', plan=fresh)
                 result['citekey'] = fresh['citekey']
-                expected_attachments = {x['key']: x for x in fresh['children'] if x['data'].get('itemType') == 'attachment'}
+                attachment_phase = True
+                expected_attachments = {x['key']: x for x in fresh['children'] if _file_attachment(x)}
                 for action in fresh['actions']:
                     kind = action['action']
                     if kind == 'rename':
@@ -601,7 +693,7 @@ def apply_item(client: Client, plan: dict, *, swap: bool=False, allow_redo: bool
                         _import(client, fresh, source, action['newName'], action.get('title') or Path(action['newName']).stem, journal)
                     elif kind == 'move_annotations':
                         children = _children(client, _get(client, plan['key']))
-                        targets = [x for x in children if x['data'].get('filename') == action['toName']]
+                        targets = [x for x in children if _file_attachment(x) and x['data'].get('filename') == action['toName']]
                         if len(targets) != 1:
                             raise IntakeBlocked('annotation destination missing/duplicated')
                         for old in fresh['annotations'][action['fromAttKey']]:
@@ -661,6 +753,8 @@ def apply_item(client: Client, plan: dict, *, swap: bool=False, allow_redo: bool
                             restored = _get(client, original['key'])
                             if restored['data'].get('title', '') != original['data'].get('title', ''):
                                 client.patch_item(original['key'], {'title': original['data'].get('title', '')}, restored['version'])
+                if isinstance(exc, IntakeBlocked) and (not attachment_phase) and (result.get('metadata_restore') in ('unchanged', 'restored')):
+                    result['intake_recheck'] = True
                 journal.write('recovery', result=result)
     except Exception as exc:
         result['blocked'].append(f'{type(exc).__name__}: {exc}')

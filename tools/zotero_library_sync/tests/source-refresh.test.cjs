@@ -3,7 +3,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { Bridge, OP, fixture, ui } = require("./helpers.cjs");
 const options = { keys: ["ABCDEFG2"], workers: 1, chunk_parallel: 1, limit: 0, translate: true };
-const capabilities = ["keys-v1", "mineru-v1", "translation-policy-v1", "model-profiles-v2", "model-test-role-v1", "source-refresh-v1"];
+const capabilities = ["keys-v1", "page-reader-v1", "translation-policy-v1", "model-profiles-v2", "model-test-role-v1", "source-refresh-v1"];
 function refreshUI(primary = null) {
   const f = fixture(); f.state.capabilities = [...capabilities];
   const u = ui(f);

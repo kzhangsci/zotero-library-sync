@@ -1,25 +1,32 @@
 # Library Sync · Zotero 文献同步
 
-Windows x64 上的 Zotero 10.0 插件。选中文献或检测任意分类中的新增条目，预演后在后台整理正本和批注本、解析 PDF、质检，并按需生成段落对照的中文译文。任务页显示验收、索引与本地 Git 提交进度。
+**当前版本 0.2.0-beta.26**　[下载本版](https://github.com/kzhangsci/zotero-library-sync/releases/tag/v0.2.0-beta.26) · [全名规则与升级操作](NAMING.md) · [历版下载与恢复](VERSIONS.md) · [macOS 指南](MACOS.md)
 
-**beta.15 更新**：混合失败的批次也能安全暂停——已有验收、已暂停与未通过验收的文献在同一张暂停凭据里各自留证，恢复只补健康子集的缺失步骤，失败文献进入“待处理清单”而不阻塞、也不被伪装成已通过；历史遗留的“请求过暂停但未生成凭据”受阻任务提供证据核验式恢复（只读核验后启动新子任务，原记录不改动）。恢复前可预览“原任务冻结模型 vs 当前已保存模型”并显式选择，默认沿用冻结配置，选择后若保存的配置再变化则拒绝执行。任务页每篇文献新增“详情”：错误码中文释义、失败阶段、文件/单元证据、日志尾部、问题台账状态与可用处置。处置动作先预览再确认（一次性令牌绑定文献字节、模型配置与身份，变化须重新预览），模型类动作全部在隔离候选目录执行并完整验收，通过才逐文件发布并可回滚；“仅重新翻译中文”从核验过的当前 EN 生成全新 ZH 候选，不重解析 PDF。新增随包公共期刊缩写基础表（常见海洋/地学期刊的文件名/引用键短码，非 ISO 4 缩写），个人覆盖表优先；未知期刊在预演中可直接补表保存。三个月报告清理不会删除活跃恢复证据、未决问题台账或排除偏好。
+选择 Zotero 条目或检测分类新增文献，核对预演结果后确认。后台按第一作者姓名统一引用键、PDF、文献目录和 Markdown 名称。举例来说，姓 Zhang、名 Kun 的条目可从 `Zhang2022JGRO-Ocean` 变为 `Zhangkun2022JGRO-Ocean`。只导入文件、检测或预演不会触发改名。
 
-**beta.9 更新**：检测结果、逐篇包含/翻译勾选与模型设置三者分离——预演后修改模型只标记“绑定待更新”，保存配置后经 `/v1/preview/rebind` 本地更新预演模型快照（不联网、不重新检测），检测范围、附件计划、待办与逐篇选择全部保留，签发新预演编号并作废旧编号。任务运行中可把模型修改保存为“下一任务”草稿（Key 与 MinerU 更新仍需任务结束）。模型目录独立成通道：QC/ZH 并行加载、同身份请求合并、10 分钟缓存并按凭据代际失效。预演摘要按当前逐篇选择把可执行条目分为“预计需补齐”与“已有成果待复核”。
+使用 PyMuPDF 本地提取正文，也可选择支持图像输入的质检模型按页转录。支持分块质检、暂停与恢复、按需中文翻译、结构验收和单篇登记。当前版无需 MinerU。历史版本中出现的模型与登录入口按当时版本理解。
+
+**请同时更新插件和后台。** 已有文献、个人笔记和批注不会因升级被全库重写。默认保留正本和独立批注本。自有代码与组合发行的许可条件见 [发行说明](DISTRIBUTION_LICENSE.md)。
 
 ## 下载和安装
 
-从 [GitHub Releases](https://github.com/kzhangsci/zotero-library-sync/releases/tag/v0.2.0-beta.15) 下载 beta.15 XPI，在 Zotero 的插件管理器中从文件安装。新安装还需要 Windows 后台包。已有用户应等当前任务结束后更新插件，并重启空闲后台服务以加载后台修复。以下命令可用源码和官方依赖生成完整安装包。准备 Windows x64、Python 3.12 或以上、Git、Zotero 和 Better BibTeX，在下载并解压的源码根目录运行：
+升级后台文件后，在面板点击“更新 / 重启空闲后台”，重新加载新代码并核验后台版本。
+该按钮不会下载或覆盖程序文件，不会开始同步，也不会重做已验收文献。
+同步、处置或其他写入操作未结束时拒绝重启；旧版未完成的模型列表查询/连接测试可能取消。
+“详情”中的“补齐本篇失败步骤”只处理所选失败篇：按需质检、补齐缺失中文，候选完整验收后再写回。
+
+从 [GitHub Releases](https://github.com/kzhangsci/zotero-library-sync/releases) 下载对应版本 XPI（本地构建产物位于 release/dist），在 Zotero 的插件管理器中从文件安装。新安装还需要对应系统的后台包；macOS 安装请按上面的 macOS 指南操作。已有用户应等当前任务结束后更新插件，并重启空闲后台服务以加载后台修复。以下命令可用源码和官方依赖生成完整安装包。准备 Windows x64、Python 3.12 或以上、Git、Zotero 和 Better BibTeX，在下载并解压的源码根目录运行：
 
 ```powershell
 py -3 -B release/fetch_dependencies.py --apply
 py -3 -B tools/build_library_release.py --apply
 ```
 
-生成的 Windows ZIP 位于 `release/dist`。第三方运行时由构建者从上游下载，构建器逐项校验锁文件中的 SHA-256。GitHub Release 提供插件、源码和 Windows 后台包。项目尚未指定开源许可证。
+生成的 Windows ZIP 位于 `release/dist`。第三方运行时由构建者从上游下载，构建器逐项校验锁文件中的 SHA-256。GitHub Release 提供插件、源码和 Windows 后台包。自有源码采用 MIT；集成 PyMuPDF/MuPDF 的组合发行遵守 AGPL。第三方许可与对应源码义务见发行许可说明。
 
 ## 配置 Windows 后台
 
-解压 `library-sync-0.2.0-beta.15-windows-x64.zip` 到普通目录。先预演：
+解压 `library-sync-0.2.0-beta.26-windows-x64.zip` 到普通目录。先预演：
 
 ```powershell
 .\setup.ps1 -LibraryDir 'D:\Research\Library' -BaselineDate '2026-10-25' `
@@ -48,7 +55,7 @@ DATA 的 `.gitignore` 排除凭据、缓存、解析产物、output 和 CLI 工�
 Library 由用户单独选择。安装配置为 `app/library-sync.json`，没有个人预设路径或密钥。
 默认 Zotero 数据目录为当前用户的 `Zotero`，自定义数据目录可在配置中填写 `zotero_data_dir`。
 
-在 Zotero 的插件管理界面从文件安装 `app/addon/library-sync-0.2.0-beta.15.xpi`。仅安装 XPI 不包含本版 Python 后台变更（暂停/恢复增强、诊断与处置、期刊基础表都在后台）：面板会按能力握手检测旧后台并禁用相应入口、给出升级提示，不影响正在运行的任务；请同时更新 Windows 后台包。升级时保留原有 `data` 目录即可保留个人期刊覆盖表与问题台账。
+在 Zotero 的插件管理界面从文件安装 `app/addon/library-sync-0.2.0-beta.26.xpi`。仅安装 XPI 不包含本版 Python 后台变更（暂停/恢复增强、诊断与处置、期刊基础表都在后台）：面板会按能力握手检测旧后台并禁用相应入口、给出升级提示，不影响正在运行的任务；请同时更新 Windows 后台包。升级时保留原有 `data` 目录即可保留个人期刊覆盖表与问题台账。
 默认安装可自动定位；自定义安装需在插件设置中填写 `app` 与 `app/runtime/pythonw.exe`。
 已保存的旧插件路径优先于自动发现，迁移时应明确更新这两个路径。
 更新源为保留域名 `.invalid`；当前只支持手动更新，没有部署自动更新服务。
@@ -106,7 +113,7 @@ Library 中的 `resources/glossary.md` 初始是空术语表，不包含原作�
 文件 SHA-256；`source.sha256` 覆盖源码包文件；`SHA256SUMS.txt` 覆盖发行 ZIP/XPI。
 Windows 包另有 `app/FILES.json` 和 `bundle.sha256`。
 
-参考 [BUILD.md](BUILD.md)、[PRIVACY.md](PRIVACY.md)、[LICENSE_PENDING.md](LICENSE_PENDING.md)
+参考 [BUILD.md](BUILD.md)、[PRIVACY.md](PRIVACY.md)、[发行许可说明](DISTRIBUTION_LICENSE.md)
 及 [第三方对应源码获取指引](THIRD_PARTY_SOURCE_GUIDE.md)。
 
 ## 更换全文与模型参数
